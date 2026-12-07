@@ -83,6 +83,9 @@ private:
     int Berta_detector_type = 0; // 0: Jameson detector, 1: Berta derivative-ratio detector
     int Berta_fallback_type = 0; // 0: WENO3 fallback, 1: PLM fallback
     double strength; // Strength of perturbation for test problems.
+    // Nonradial pulse (init_condition_type 4/5), as fractions of outer-inner radius.
+    double nonradial_pulse_center = 0.5; // center radius = inner + center*(outer-inner)
+    double nonradial_pulse_radius = 0.2; // pulse support radius = radius*(outer-inner)
     // Default to the largest supported iteration cadence without overflowing int.
     int write_cadence = std::numeric_limits<int>::max();
     int slice_cadence = std::numeric_limits<int>::max();
@@ -219,6 +222,8 @@ public:
     static int get_Berta_detector_type() {return getInstance().Berta_detector_type;}
     static int get_Berta_fallback_type() {return getInstance().Berta_fallback_type;}
     static double get_strength() {return getInstance().strength;}
+    static double get_nonradial_pulse_center() {return getInstance().nonradial_pulse_center;}
+    static double get_nonradial_pulse_radius() {return getInstance().nonradial_pulse_radius;}
     static int get_write_cadence() {return getInstance().write_cadence;}
     static int get_slice_cadence() {return getInstance().slice_cadence;}
     static double get_write_time_cadence() {return getInstance().write_time_cadence;}
@@ -359,6 +364,8 @@ public:
         args.add("Berta_detector_type", Berta_detector_type);
         args.add("Berta_fallback_type", Berta_fallback_type);
         args.add("strength", strength);
+        args.add("nonradial_pulse_center", nonradial_pulse_center);
+        args.add("nonradial_pulse_radius", nonradial_pulse_radius);
         args.add("write_cadence", write_cadence);
         args.add("slice_cadence", slice_cadence);
         args.add("write_time_cadence", write_time_cadence);
@@ -513,6 +520,13 @@ public:
         requireGeometry(inner_radius, "inner_radius");
         requireGeometry(outer_radius, "outer_radius");
         requireGeometry(radial_stretch, "radial_stretch");
+        if (!(nonradial_pulse_radius > 0.0)
+            || !(nonradial_pulse_center - nonradial_pulse_radius > 0.0)
+            || !(nonradial_pulse_center + nonradial_pulse_radius < 1.0)) {
+            throw std::invalid_argument(
+                "nonradial_pulse_center/radius must keep the pulse strictly inside the shell: "
+                "0 < center-radius and center+radius < 1.");
+        }
         if (spatial_order != 2 && spatial_order != 4) {
             throw std::invalid_argument("spatial_order must be 2 or 4.");
         }
@@ -975,6 +989,8 @@ public:
         pout(0) << "Berta_detector_type: " << Berta_detector_type << endl;
         pout(0) << "Berta_fallback_type: " << Berta_fallback_type << endl;
         pout(0) << "strength: " << strength << endl;
+        pout(0) << "nonradial_pulse_center: " << nonradial_pulse_center << endl;
+        pout(0) << "nonradial_pulse_radius: " << nonradial_pulse_radius << endl;
         pout(0) << "write_cadence: " << write_cadence << endl;
         pout(0) << "slice_cadence: " << slice_cadence << endl;
         pout(0) << "write_time_cadence: " << write_time_cadence << endl;
