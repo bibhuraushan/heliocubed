@@ -5,6 +5,7 @@
 #include "MHD_Jmap.H"
 #include "MHD_CME.H"
 #include "MHD_LevelRK.H"
+#include "MHD_PoissonCleaning.H"
 #include "MHD_AMR.H"
 #include <chrono> // Used by timer
 
@@ -350,6 +351,10 @@ int main(int argc, char *argv[])
 
       HelioCubed::MBLevelRK<BoxOp_EulerCubedSphere, MBMap_CubedSphereShell<HOST>, double> rk4(map, iop);
       if (ParseInputs::uses_glm()) rk4.setGLMState(&psi);
+      // Projection cleaning, applied to JU between steps.
+      std::unique_ptr<HelioCubed::PoissonCleaner> poisson;
+      if (ParseInputs::uses_poisson())
+        poisson = std::make_unique<HelioCubed::PoissonCleaner>(layout, iop);
       // OP::P_floor(JU,dVolrLev,iop,layout,time,dt,gamma);
       Write_W(JU, eulerOp, iop, restart_step, time, dt, true, true);            
       if(!ParseInputs::get_jmaps().empty())
@@ -474,6 +479,15 @@ int main(int argc, char *argv[])
                            : reachesRusanovEnd ? cmeRusanovEnd
                            : time_exceeded ? max_time : time + dt;
           cmeInsertedThisStep = insertCMEIfDue();
+          // An inserted CME is not divergence-free against the ambient field.
+          if (poisson && (iter % ParseInputs::get_poisson_cadence() == 0 || cmeInsertedThisStep))
+            {
+              const auto report = poisson->clean(JU, dVolrLev, time);
+              pout(0) << "Poisson cleaning: div(B) rms " << report.rmsBefore << " -> " << report.rmsAfter
+                      << ", max " << report.maxBefore << " -> " << report.maxAfter << " G/cm; "
+                      << report.projections << " projections, " << report.iterations
+                      << " iterations" << endl;
+            }
           if (!OP::validConservedState(JU))
             {
               pout(0) << "Error: nonfinite conserved state or nonpositive cell-average "

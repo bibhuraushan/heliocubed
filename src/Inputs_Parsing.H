@@ -122,11 +122,15 @@ private:
     string restart_file;
     double gamma = 1.66667; // Ratio of specific heats
     int temporal_order = 4; // Temporal order of accuracy
-    int divergence_cleaning = 1; // 0: none, 1: Powell 8-wave source, 2: Dedner mixed GLM, 3: GLM plus the Powell source
+    int divergence_cleaning = 1; // 0: none, 1: Powell 8-wave source, 2: Dedner mixed GLM, 3: GLM plus the Powell source, 4: Poisson projection, 5: projection plus the Powell source
     double glm_ch = -1.0; // GLM cleaning speed in cm/s; <= 0 sets it every step from the CFL limit
     double glm_ch_factor = 1.0; // Adaptive c_h as a fraction (0,1] of the largest speed the timestep allows
     double glm_alpha = 0.1; // GLM damping: psi is multiplied by exp(-glm_alpha*c_h*dt/dx_local) each step
     int glm_psi_inner_bc = 0; // Inner radial ghost cells for psi: 0 zero gradient, 1 psi = 0
+    int poisson_cadence = 1; // Steps between Poisson projections; one also follows every CME insertion
+    double poisson_tolerance = 1.0e-2; // Poisson cleaning stops when the rms div(B) falls to this fraction of its value on entry
+    int poisson_max_iterations = 100; // Largest number of Poisson solver iterations in one cleaning
+    int poisson_conserve_energy = 0; // After the projection: 0 keeps thermal pressure, 1 keeps total energy
     int linear_viscosity = 1; // 0: No linear viscosity, 1: Linear viscosity
     int nonlinear_viscosity = 1; // 0: No nonlinear viscosity, 1: Nonlinear viscosity
     int viscosity_order = 5; // Linear viscosity order: 3 or 5
@@ -289,12 +293,19 @@ public:
     static int get_temporal_order() {return getInstance().temporal_order;}
     static int get_divergence_cleaning() {return getInstance().divergence_cleaning;}
     static bool uses_powell_source()
-    {const int d = getInstance().divergence_cleaning; return d == 1 || d == 3;}
-    static bool uses_glm() {return getInstance().divergence_cleaning >= 2;}
+    {const int d = getInstance().divergence_cleaning; return d == 1 || d == 3 || d == 5;}
+    static bool uses_glm()
+    {const int d = getInstance().divergence_cleaning; return d == 2 || d == 3;}
+    static bool uses_poisson()
+    {const int d = getInstance().divergence_cleaning; return d == 4 || d == 5;}
     static double get_glm_ch() {return getInstance().glm_ch;}
     static double get_glm_ch_factor() {return getInstance().glm_ch_factor;}
     static double get_glm_alpha() {return getInstance().glm_alpha;}
     static int get_glm_psi_inner_bc() {return getInstance().glm_psi_inner_bc;}
+    static int get_poisson_cadence() {return getInstance().poisson_cadence;}
+    static double get_poisson_tolerance() {return getInstance().poisson_tolerance;}
+    static int get_poisson_max_iterations() {return getInstance().poisson_max_iterations;}
+    static int get_poisson_conserve_energy() {return getInstance().poisson_conserve_energy;}
     static bool uses_second_order_limiter()
     {return get_spatial_order() == 2 && get_limiter() != 0;}
     // The slope limiter supplies dissipation for limited O2. Apply the same switches
@@ -408,6 +419,10 @@ public:
         args.add("glm_ch_factor", glm_ch_factor);
         args.add("glm_alpha", glm_alpha);
         args.add("glm_psi_inner_bc", glm_psi_inner_bc);
+        args.add("poisson_cadence", poisson_cadence);
+        args.add("poisson_tolerance", poisson_tolerance);
+        args.add("poisson_max_iterations", poisson_max_iterations);
+        args.add("poisson_conserve_energy", poisson_conserve_energy);
         args.add("linear_viscosity", linear_viscosity);
         args.add("nonlinear_viscosity", nonlinear_viscosity);
         args.add("viscosity_order", viscosity_order);
@@ -598,10 +613,26 @@ public:
         if (viscosity_order != 3 && viscosity_order != 5) {
             throw std::invalid_argument("viscosity_order must be 3 or 5.");
         }
-        if (divergence_cleaning < 0 || divergence_cleaning > 3) {
-            throw std::invalid_argument("divergence_cleaning must be 0 (none), 1 (Powell), 2 (GLM) or 3 (GLM plus Powell).");
+        if (divergence_cleaning < 0 || divergence_cleaning > 5) {
+            throw std::invalid_argument("divergence_cleaning must be 0 (none), 1 (Powell), 2 (GLM), 3 (GLM plus Powell), "
+                "4 (Poisson projection) or 5 (projection plus Powell).");
         }
-        if (divergence_cleaning >= 2) {
+        if (divergence_cleaning == 4 || divergence_cleaning == 5) {
+            if (amr_max_level != 0)
+                throw std::invalid_argument("Poisson cleaning (divergence_cleaning 4 or 5) is implemented only "
+                    "without AMR (amr_max_level 0).");
+            if (CUBED_SPHERE_SHELL_RADIAL_COORD != 0)
+                throw std::invalid_argument("Poisson cleaning requires radial coordinate 0.");
+            if (poisson_cadence < 1)
+                throw std::invalid_argument("poisson_cadence must be at least 1.");
+            if (!(poisson_tolerance > 0.0) || !(poisson_tolerance < 1.0))
+                throw std::invalid_argument("poisson_tolerance must be in (0,1).");
+            if (poisson_max_iterations < 1)
+                throw std::invalid_argument("poisson_max_iterations must be at least 1.");
+            if (poisson_conserve_energy != 0 && poisson_conserve_energy != 1)
+                throw std::invalid_argument("poisson_conserve_energy must be 0 (keep pressure) or 1 (keep total energy).");
+        }
+        if (divergence_cleaning == 2 || divergence_cleaning == 3) {
             if (spatial_order != 4 || spatial_operator != 1 || amr_max_level != 0)
                 throw std::invalid_argument("GLM cleaning (divergence_cleaning 2 or 3) is implemented only for the "
                     "fourth-order standard operator without AMR (spatial_order 4, spatial_operator 1, amr_max_level 0).");
@@ -1100,7 +1131,13 @@ public:
         }
         pout(0) << "temporal_order: " << temporal_order << endl;
         pout(0) << "divergence_cleaning: " << divergence_cleaning << endl;
-        if (divergence_cleaning >= 2) {
+        if (divergence_cleaning == 4 || divergence_cleaning == 5) {
+            pout(0) << "Poisson cleaning: every " << poisson_cadence << " step(s), rms div(B) reduced to "
+                    << poisson_tolerance << " of its value, at most " << poisson_max_iterations << " iterations, "
+                    << (poisson_conserve_energy ? "total energy" : "thermal pressure") << " kept"
+                    << (divergence_cleaning == 5 ? ", plus Powell source" : "") << endl;
+        }
+        if (divergence_cleaning == 2 || divergence_cleaning == 3) {
             pout(0) << "GLM cleaning: c_h = ";
             if (glm_ch > 0) pout(0) << glm_ch << " cm/s (fixed)";
             else pout(0) << glm_ch_factor << " x largest stable speed (set each step)";

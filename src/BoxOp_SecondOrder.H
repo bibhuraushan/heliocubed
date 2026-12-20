@@ -161,7 +161,7 @@ inline void BoxOp_EulerCubedSphere<T,MAP,MEM>::secondOrderOperator(
     const int block=this->block();
     const T h=this->dx()[1];
     const bool magneticTest=isConstantMagneticFieldTest(ParseInputs::get_init_condition_type());
-    const bool powell=ParseInputs::get_divergence_cleaning()==1;
+    const bool powell=ParseInputs::uses_powell_source();
     State converted;
     if (!cartesianPrimitives)
     {

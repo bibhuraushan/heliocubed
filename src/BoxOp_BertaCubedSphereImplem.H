@@ -1804,7 +1804,7 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::BertaOperator
   const bool magneticTest =
       isConstantMagneticFieldTest(ParseInputs::get_init_condition_type());
   BoxData<T,DIM,MEM> magneticAvg;
-  if (ParseInputs::get_divergence_cleaning() == 1 && magneticTest)
+  if (ParseInputs::uses_powell_source() && magneticTest)
     BertaPowellMagneticAverages(magneticAvg,a_USph,a_block);
 
   for (int dir = 0; dir < DIM; dir++)
@@ -1914,7 +1914,7 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::BertaOperator
     WFace_C += WFace_R;
     WFace_C *= 0.5;
 
-    if (ParseInputs::get_divergence_cleaning() == 1)
+    if (ParseInputs::uses_powell_source())
     {
       // The Powell flux needs face averages and a full source halo. Centered
       // interpolation of native magnetic averages supplies both without the
@@ -2069,7 +2069,7 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::BertaOperator
       rhsIncr);
   }
 
-  if (ParseInputs::get_divergence_cleaning() == 1)
+  if (ParseInputs::uses_powell_source())
   {
     DivBPowell2(a_Rhs,minusJDivB,WPoint,cellBasis,false);
   }

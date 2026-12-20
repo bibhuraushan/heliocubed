@@ -766,9 +766,13 @@ public:
 
   // Compute physical div(B) from the same discrete operator used by Powell cleaning.
   // O2 AMR can supply its already prepared Cartesian primitives.
+  // a_linear selects the divergence that is linear in B at the same order:
+  // unlimited PLM faces at order two, the standard fourth-order faces for
+  // either fourth-order operator. Poisson cleaning needs that one.
   inline void computeDivB(BoxData<T,1,MEM>& a_divB,
                           const State& a_USph,
-                          bool a_cartesianPrimitives = false) const;
+                          bool a_cartesianPrimitives = false,
+                          bool a_linear = false) const;
 
   // GLM (Dedner) cleaning, divergence_cleaning 2 or 3. Standard O4 operator only.
   // Add the grad(psi) term to the mapped magnetic flux in direction a_dir.

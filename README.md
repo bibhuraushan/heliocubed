@@ -113,6 +113,94 @@ Decimal years and existing day-first input dates remain supported. JSON exports
 require the year-first format with `Z`. CME insertion times are calculated from
 the fit epoch and propagation settings; calendar times in reports also use `Z`.
 
+## Divergence cleaning
+
+`divergence_cleaning` selects how div(B) is controlled:
+
+| Value | Method | Available with |
+| --- | --- | --- |
+| 0 | None | Every scheme |
+| 1 | Powell eight-wave source (default) | Every scheme |
+| 2 | Dedner mixed GLM | Standard fourth-order operator, `amr_max_level=0` |
+| 3 | GLM plus the Powell source | As 2 |
+| 4 | Poisson projection | Every spatial scheme, `amr_max_level=0` |
+| 5 | Poisson projection plus the Powell source | As 4 |
+
+### Poisson projection
+
+Between time steps the projection solves div(grad phi) = div(B) on the shell,
+with phi = 0 at the inner and outer boundaries, and subtracts grad(phi) from B.
+The other conserved variables are unchanged, apart from the energy option below.
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `poisson_cadence` | 1 | Steps between cleanings. One also follows every CME insertion. |
+| `poisson_tolerance` | 0.01 | A cleaning stops when the rms div(B) has fallen to this fraction of its value on entry. |
+| `poisson_max_iterations` | 100 | Largest number of solver iterations in one cleaning. |
+| `poisson_conserve_energy` | 0 | 0 changes the total energy so that the thermal pressure is unchanged. 1 keeps the total energy; the pressure can then become negative where the plasma beta is low. |
+
+Each cleaning reports the rms and largest div(B) before and after, the number
+of projections it applied and the solver iterations they took:
+
+```text
+Poisson cleaning: div(B) rms 5.88e-17 -> 3.81e-19, max 2.97e-15 -> 1.37e-17 G/cm; 3 projections, 15 iterations
+```
+
+Points to know before using it:
+
+- **Which div(B) is removed.** The projection is linear, so it targets the
+  divergence of the scheme with its limiter or WENO weights switched off:
+  unlimited PLM faces at second order, fourth-order faces otherwise. For
+  unlimited second order and for the standard fourth-order operator this is
+  the `divB` of `output_divB` and of the Powell source. With a limiter or the
+  Berta operator, the output `divB` keeps the part that the limiter itself
+  produces and falls less than the reported values.
+- **Cost.** The solver has no multigrid, so its iteration count grows with
+  resolution and is largest for smooth, shell-wide divergence. On a
+  6 x 24 x 24 x 60 file-driven solar wind, cleaning every step lengthened a
+  fourth-order step by about 45% and made a second-order step about seven
+  times longer; `poisson_cadence 10` reduced the latter to a little over
+  twice. A cleaning that stops at `poisson_max_iterations` keeps what it has
+  gained, and the next one continues from there.
+- **Non-solenoidal data.** A projection removes divergence wherever it is,
+  including divergence that the inputs put in. A file-driven initial state
+  that extends the boundary map radially is strongly non-solenoidal, and the
+  first cleaning changes it substantially. A current sheet that the boundary
+  map does not resolve has the same effect at every step; see the next
+  section before using the projection for a solar-wind case.
+
+Set `HELIOCUBED_POISSON_CHECK` in the environment to print a check of the
+discrete gradient at start-up and to verify that every ghost cell the solver
+reads is filled.
+
+### Boundary map and the projection
+
+The projection and the Powell source give the same solar wind only when the
+boundary map resolves the heliospheric current sheet. In the WSA-type map
+supplied in `scripts/`, Br changes sign between two neighbouring 1 degree
+cells. On the grid this is a jump, and the discrete divergence of a jump does
+not vanish. The Powell source carries that divergence out with the wind. The
+projection removes it at every step by adding a field across the sheet,
+mostly latitudinal, which is then carried outward.
+
+The table compares `divergence_cleaning 5` with `divergence_cleaning 1` after
+5.2 days of a second-order (MC) run on 6 x 24 x 24 x 60 cells, for the
+supplied map and for a copy in which Br was smoothed with a Gaussian of
+4 degrees (about one grid cell) and Bphi recomputed from it:
+
+| | Supplied map | Smoothed Br |
+| --- | --- | --- |
+| rms Btheta / rms Br, first radial cell: Powell | 0.010 | 0.010 |
+| rms Btheta / rms Br, first radial cell: projection | 0.36 | 0.026 |
+| rms difference in Bphi, rest of the shell | 14% | 6.5% |
+| rms difference in Br, rest of the shell | 4.5% | 2.9% |
+| Largest difference in density | 8% | 3% |
+| rms div(B) that each cleaning finds (G/cm) | 1.0e-18 | 1.2e-19 |
+
+Smoothing changes the solution itself: the Powell run with the smoothed map
+differed from the Powell run with the supplied map by 7% rms in Br and 8% in
+Bphi. HelioCubed does not smooth the map; prepare it before the run.
+
 ## CME shapes and insertion
 
 Set `num_CMEs` and supply indexed `CME0.*`, `CME1.*`, ... blocks. Sources are

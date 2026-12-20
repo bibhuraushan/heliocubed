@@ -175,7 +175,8 @@ inline void
 BoxOp_EulerCubedSphere<T,MAP,MEM>::computeDivB(
                         BoxData<T,1,MEM>& a_divB,
                         const State& a_USph,
-                        bool a_cartesianPrimitives) const
+                        bool a_cartesianPrimitives,
+                        bool a_linear) const
 {
   PR_TIME("BoxOp_EulerCubedSphere::computeDivB()");
 
@@ -205,6 +206,28 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::computeDivB(
     for (int dir=0;dir<DIM;++dir)
     {
       const Box faces=a_divB.box().extrude(dir);
+      auto normal=CubedSphereShell::adjA<T,MEM>(faces,dxiPerp,block,dir);
+      auto area=slice(adjDr,dir);
+      if (a_linear)
+      {
+        // The mean of the unlimited PLM states, (-1,5,5,-1)/8, without the
+        // limiter or the positivity fallback of the complete state.
+        const Stencil<T> unlimited = T(0.625)*Shift::Zeros() + T(0.625)*Shift::Basis(dir,-1)
+            - T(0.125)*Shift::Basis(dir,1) - T(0.125)*Shift::Basis(dir,-2);
+        const T b0=magneticTest
+            ? testProblemBackgroundBx(ParseInputs::get_init_condition_type()) : T(0);
+        BoxData<T,DIM,MEM> magnetic(w.box());
+        forallInPlace([] PROTO_LAMBDA(Var<T,DIM,MEM>& b,
+            const Var<T,NUMCOMPS,MEM>& w,T b0)
+        {for(int j=0;j<DIM;++j)b(j)=w(iBX+j);b(0)+=b0;},magnetic,w,b0);
+        BoxData<T,DIM,MEM> faceB=unlimited(magnetic,faces);
+        auto flux=forallOverwrite<T,1,MEM>([] PROTO_LAMBDA(
+            Var<T,1,MEM>& f,const Var<T,DIM,MEM>& b,const Var<T,DIM,MEM>& normal,
+            const Var<T,1,MEM>& area)
+        {f(0)=0;for(int j=0;j<DIM;++j)f(0)+=b(j)*normal(j)*area(0);},faceB,normal,area);
+        minusJDivB+=Stencil<T>::FluxDivergence(dir)(flux,-T(1)/this->dx()[dir]);
+        continue;
+      }
       State left,right;
       reconstructPLM(left,right,w,faces,dir);
       if (magneticTest)
@@ -214,8 +237,6 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::computeDivB(
             Var<T,NUMCOMPS,MEM>& r,T b0)
         {l(iBX)+=b0;r(iBX)+=b0;},left,right,b0);
       }
-      auto normal=CubedSphereShell::adjA<T,MEM>(faces,dxiPerp,block,dir);
-      auto area=slice(adjDr,dir);
       auto flux=forallOverwrite<T,1,MEM>([] PROTO_LAMBDA(
           Var<T,1,MEM>& f,const Var<T,NUMCOMPS,MEM>& l,
           const Var<T,NUMCOMPS,MEM>& r,const Var<T,DIM,MEM>& normal,
@@ -224,7 +245,7 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::computeDivB(
       minusJDivB+=Stencil<T>::FluxDivergence(dir)(flux,-T(1)/this->dx()[dir]);
     }
   }
-  else if (ParseInputs::get_spatial_operator() == 2)
+  else if (ParseInputs::get_spatial_operator() == 2 && !a_linear)
   {
     const T eta_d = ParseInputs::get_Berta_eta_d();
     const int detector_type = ParseInputs::get_Berta_detector_type();
