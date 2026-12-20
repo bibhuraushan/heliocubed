@@ -546,6 +546,10 @@ public:
       const MBLevelBoxData<T,NUMCOMPS,MEM>& primitive);
   // Bind only for the current patch evaluation; the owning level retains storage.
   void setSharedPanelStates(const PanelStates* states) const {m_panelStates=states;}
+  // GLM cleaning under AMR: bind this patch's stage psi (every ghost cell
+  // filled), its rate output and c_h for one evaluation; null unbinds.
+  void setGLMStage(const BoxData<T,1,MEM>* a_psi, BoxData<T,1,MEM>* a_rate, T a_ch) const
+  {m_glmPsi=a_psi;m_glmRhs=a_rate;m_glmCh=a_ch;}
 
   /// Restore the analytic Cartesian background used by magnetized tests.
   inline void addTestProblemBackgroundB(

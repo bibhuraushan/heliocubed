@@ -121,10 +121,32 @@ the fit epoch and propagation settings; calendar times in reports also use `Z`.
 | --- | --- | --- |
 | 0 | None | Every scheme |
 | 1 | Powell eight-wave source (default) | Every scheme |
-| 2 | Dedner mixed GLM | Standard fourth-order operator, `amr_max_level=0` |
+| 2 | Dedner mixed GLM | Standard fourth-order operator, uniform grid or AMR |
 | 3 | GLM plus the Powell source | As 2 |
 | 4 | Poisson projection | Every spatial scheme, `amr_max_level=0` |
 | 5 | Poisson projection plus the Powell source | As 4 |
+
+### GLM cleaning with AMR
+
+With `amr_max_level > 0`, every level carries the cleaning scalar psi beside
+its state, for RK3 and RK4 with or without `amr_subcycling`.
+
+- **Coupling between levels.** Fine ghost cells of psi are interpolated from
+  the parent to fourth order, covered parent cells take the average of their
+  children, and new fine patches are interpolated from the parent. psi has no
+  flux register of its own: its flux is part of the magnetic flux, which the
+  state registers already reconcile.
+- **Cleaning speed.** One `c_h` serves the hierarchy. The adaptive value
+  (`glm_ch <= 0`) is the largest speed that satisfies, on every level, the CFL
+  condition that limits that level's step, times `glm_ch_factor`. It is
+  printed at the first step and every 100 steps.
+- **Damping.** After each coarse step psi is multiplied by
+  `exp(-glm_alpha c_h dt / dx)`, with `dx` the smallest width of the cell on
+  its own level, so finer levels damp faster.
+- **Files.** Each checkpoint set gains `<prefix>_amr_<step>_L<level>_psi.hdf5`
+  per level. A restart from a set without these files starts from psi = 0.
+  With `output_divB=1`, AMR plot files carry `psi` after `divB` (zero without
+  GLM).
 
 ### Poisson projection
 
@@ -561,7 +583,8 @@ and `amr_level`. This setting controls output independently of the solver's
 microgauss with radial components multiplied by `(r/AU)^2` and transverse
 components by `r/AU`. For Cartesian output this magnetic scaling is applied
 in the spherical basis before rotating back to Cartesian components.
-`output_divB=1` always adds physical `divB` in G/cm.
+`output_divB=1` always adds physical `divB` in G/cm; AMR plot files then also
+carry the GLM scalar `psi` in G cm/s.
 
 `slices` selects any combination of `X Y Z R`; AMR slices omit covered coarse
 cells. Checkpoints retain conservative state. Probes sample the finest available

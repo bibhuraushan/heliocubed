@@ -633,9 +633,9 @@ public:
                 throw std::invalid_argument("poisson_conserve_energy must be 0 (keep pressure) or 1 (keep total energy).");
         }
         if (divergence_cleaning == 2 || divergence_cleaning == 3) {
-            if (spatial_order != 4 || spatial_operator != 1 || amr_max_level != 0)
+            if (spatial_order != 4 || spatial_operator != 1)
                 throw std::invalid_argument("GLM cleaning (divergence_cleaning 2 or 3) is implemented only for the "
-                    "fourth-order standard operator without AMR (spatial_order 4, spatial_operator 1, amr_max_level 0).");
+                    "fourth-order standard operator (spatial_order 4, spatial_operator 1).");
             if (temporal_order != 2 && temporal_order != 3 && temporal_order != 4)
                 throw std::invalid_argument("GLM cleaning requires temporal_order 2, 3 or 4.");
             if (!std::isfinite(glm_ch))

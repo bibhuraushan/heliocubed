@@ -15,17 +15,36 @@ inline void CubedSphereAMR::advanceRungeKuttaSynchronous(double dt,double time,i
     const auto& b=order==3 ? b3 : b4;
     for(unsigned l=0;l<numLevels();++l) recordLevelStep(l,dt,time);
     for(auto* grid : levels()) for(int stage=0;stage<order;++stage)
+    {
         if(!grid->rk[stage]) grid->rk[stage]=std::make_unique<Level>(grid->layout,Point::Zeros());
+        if(grid->glm && !grid->glm->rk[stage])
+            grid->glm->rk[stage]=std::make_unique<ScalarLevel>(grid->layout,Point::Zeros());
+    }
+    // With GLM cleaning, psi follows the state through every stage below. It
+    // has no flux register: its rate is a source, restricted where refined.
     for(int stage=0;stage<order;++stage)
     {
         for(auto* grid : levels())
         {
             amrCopyValid(grid->state,grid->stage);
+            if(grid->glm) amrCopyValid(grid->glm->psi,grid->glm->stage);
             for(int previous=0;previous<stage;++previous)
-                if(a[stage][previous]) grid->stage.increment(*grid->rk[previous],dt*a[stage][previous]);
+            {
+                if(!a[stage][previous]) continue;
+                grid->stage.increment(*grid->rk[previous],dt*a[stage][previous]);
+                if(grid->glm) grid->glm->stage.increment(*grid->glm->rk[previous],dt*a[stage][previous]);
+            }
         }
-        for(unsigned l=numLevels()-1;l>0;--l) restrictTo(l,level(l).stage,level(l-1).stage);
-        for(unsigned l=0;l<numLevels();++l) prepare(level(l),level(l).stage,time+c[stage]*dt,l ? &level(l-1) : nullptr);
+        for(unsigned l=numLevels()-1;l>0;--l)
+        {
+            restrictTo(l,level(l).stage,level(l-1).stage);
+            if(level(l).glm) restrictPsi(l,level(l).glm->stage,level(l-1).glm->stage);
+        }
+        for(unsigned l=0;l<numLevels();++l)
+        {
+            prepare(level(l),level(l).stage,time+c[stage]*dt,l ? &level(l-1) : nullptr);
+            if(level(l).glm) preparePsi(level(l),level(l).glm->stage,l ? &level(l-1) : nullptr);
+        }
         for(auto* grid : levels()) evaluate(*grid,true);
         for(auto& reg : m_registers) {reg->initCoarseRegisters();reg->initFineRegisters();reg->initIncrement();}
         for(auto* grid : levels()) accumulateFlux(*grid,1.0);
@@ -33,10 +52,20 @@ inline void CubedSphereAMR::advanceRungeKuttaSynchronous(double dt,double time,i
         {
             applyReflux(l-1,level(l-1).rhs,1.0,time+c[stage]*dt,"stage",stage+1);
             restrictTo(l,level(l).rhs,level(l-1).rhs);
+            if(level(l).glm) restrictPsi(l,level(l).glm->rhs,level(l-1).glm->rhs);
         }
-        for(auto* grid : levels()) amrCopyValid(grid->rhs,*grid->rk[stage]);
+        for(auto* grid : levels())
+        {
+            amrCopyValid(grid->rhs,*grid->rk[stage]);
+            if(grid->glm) amrCopyValid(grid->glm->rhs,*grid->glm->rk[stage]);
+        }
     }
-    for(auto* grid : levels()) for(int stage=0;stage<order;++stage) grid->state.increment(*grid->rk[stage],dt*b[stage]);
+    for(auto* grid : levels()) for(int stage=0;stage<order;++stage)
+    {
+        grid->state.increment(*grid->rk[stage],dt*b[stage]);
+        if(grid->glm) grid->glm->psi.increment(*grid->glm->rk[stage],dt*b[stage]);
+    }
+    dampPsi(dt);
     averageDown();
 }
 
@@ -68,9 +97,24 @@ inline void CubedSphereAMR::prepareExtrapolatedRK2Stage(unsigned l,double start,
         }
         grid.stage[index](p,c)=value;
     }
+    // The same dense output for psi.
+    if(grid.glm) for(auto index : grid.layout) for(auto p : grid.layout[index])
+    {
+        auto& glm=*grid.glm;
+        double value=(*glm.old)[index](p);
+        if(chi>0 || stage)
+        {
+            const double first=(*glm.predictor)[index](p);
+            const double difference=glm.rhs[index](p)-glm.first[index](p);
+            value+=chi*grid.stepDt*(first+0.5*chi*difference);
+            if(stage) value+=dt*(first+chi*difference);
+        }
+        glm.stage[index](p)=value;
+    }
     if(l) prepareExtrapolatedRK2Stage(l-1,start,dt,stage);
     if(fourthOrder()) prepareFourthOrder(grid,grid.stage,start+stage*dt,l ? &level(l-1) : nullptr,true);
     else prepare(grid,grid.stage,start+stage*dt,l ? &level(l-1) : nullptr);
+    if(grid.glm) preparePsi(grid,grid.glm->stage,l ? &level(l-1) : nullptr);
     grid.timeInterpolated=true;grid.preparedTime=start+stage*dt;
     grid.preparedChildStart=start;grid.preparedChildDt=dt;grid.preparedChildStage=stage;
 }
@@ -108,6 +152,13 @@ inline void CubedSphereAMR::advanceExtrapolated(double dt,double time,int order)
             grid->rk[k]=std::make_unique<Level>(grid->layout,Point::Zeros());
         initial.push_back(grid->rk[0].get());increment.push_back(grid->rk[1].get());
         amrCopyValid(grid->state,*initial.back());amrSetValLocal(*increment.back(),0);
+        if(!grid->glm) continue;
+        // psi is extrapolated with the state: rk[0] holds its initial value
+        // and rk[1] the weighted increment.
+        auto& glm=*grid->glm;
+        for(int k=0;k<2;++k) if(!glm.rk[k])
+            glm.rk[k]=std::make_unique<ScalarLevel>(grid->layout,Point::Zeros());
+        amrCopyValid(glm.psi,*glm.rk[0]);amrSetValLocal(*glm.rk[1],0);
     }
     static constexpr double weights3[3]={-1.0/3,4.0/3,0},weights4[3]={1.0/12,-4.0/3,9.0/4};
     const auto& weights=order==3 ? weights3 : weights4;
@@ -115,7 +166,11 @@ inline void CubedSphereAMR::advanceExtrapolated(double dt,double time,int order)
     {
         m_captureInitial=divisions==1;m_reuseInitial=divisions>1;
         for(auto* grid : levels()) grid->firstStageUsed=false;
-        if(divisions>1) for(unsigned l=0;l<numLevels();++l) amrCopyValid(*initial[l],level(l).state);
+        if(divisions>1) for(unsigned l=0;l<numLevels();++l)
+        {
+            amrCopyValid(*initial[l],level(l).state);
+            if(level(l).glm) amrCopyValid(*level(l).glm->rk[0],level(l).glm->psi);
+        }
         const double step=dt/divisions;
         if(ParseInputs::get_amr_verbosity()>=2 && procID()==0)
         {
@@ -131,12 +186,19 @@ inline void CubedSphereAMR::advanceExtrapolated(double dt,double time,int order)
         for(unsigned l=0;l<numLevels();++l)
             for(auto index : level(l).layout) for(auto p : level(l).layout[index]) for(int c=0;c<NUMCOMPS;++c)
                 (*increment[l])[index](p,c)+=weight*(level(l).state[index](p,c)-(*initial[l])[index](p,c));
+        for(auto* grid : levels()) if(grid->glm)
+            for(auto index : grid->layout) for(auto p : grid->layout[index])
+                (*grid->glm->rk[1])[index](p)+=weight*(grid->glm->psi[index](p)-(*grid->glm->rk[0])[index](p));
     }
     for(unsigned l=0;l<numLevels();++l)
     {
         amrCopyValid(*initial[l],level(l).state);level(l).state.increment(*increment[l],1.0);
         level(l).timeInterpolated=false;
+        if(!level(l).glm) continue;
+        amrCopyValid(*level(l).glm->rk[0],level(l).glm->psi);
+        level(l).glm->psi.increment(*level(l).glm->rk[1],1.0);
     }
+    dampPsi(dt);
     averageDown();
 }
 

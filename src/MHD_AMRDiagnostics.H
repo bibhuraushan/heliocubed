@@ -9,7 +9,8 @@ inline void CubedSphereAMR::writePlot(HDF5Handler& h5,const std::string& prefix,
     const bool cartesian=ParseInputs::get_output_coordinates()==1;
     const bool scaled=ParseInputs::get_scale_data_with_r()==1;
     const auto shell=cubedSphereShellGeometry();
-    using PlotLevel=MBLevelBoxData<double,NUMCOMPS+2+int(DivB),HOST>;
+    // output_divB appends div(B) and the GLM scalar psi (zero without GLM).
+    using PlotLevel=MBLevelBoxData<double,NUMCOMPS+2+2*int(DivB),HOST>;
     std::vector<std::unique_ptr<PlotLevel>> storage;
     std::vector<const PlotLevel*> output;
     std::vector<const OP::MapT*> maps;
@@ -46,14 +47,18 @@ inline void CubedSphereAMR::writePlot(HDF5Handler& h5,const std::string& prefix,
                 }
                 plot[index](p,NUMCOMPS)=covered(grid->number,p,grid->layout.block(index)) ? 0 : 1;
                 plot[index](p,NUMCOMPS+1)=grid->number;
-                if constexpr(DivB) plot[index](p,NUMCOMPS+2)=divergence(p);
+                if constexpr(DivB)
+                {
+                    plot[index](p,NUMCOMPS+2)=divergence(p);
+                    plot[index](p,NUMCOMPS+3)=grid->glm ? grid->glm->psi[index](p) : 0;
+                }
             }
         }
         output.push_back(&plot);maps.push_back(&grid->map);
     }
     auto names=outputPrimitiveNames();
     names.push_back("active");names.push_back("amr_level");
-    if constexpr(DivB) names.push_back("divB"); // Always physical G/cm.
+    if constexpr(DivB) {names.push_back("divB");names.push_back("psi");} // Always physical: G/cm and G cm/s.
     const std::vector<Point> ratios(m_ratios.begin(),m_ratios.begin()+numLevels()-1);
     h5.writeMBAMRData(names,maps,output,ratios,prefix);
 }

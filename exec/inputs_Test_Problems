@@ -80,7 +80,7 @@
 
 # div(B) control: 0=none, 1=Powell source, 2=GLM, 3=GLM plus Powell,
 # 4=Poisson projection, 5=projection plus Powell. GLM needs the standard
-# fourth-order operator; GLM and projection need amr_max_level=0.
+# fourth-order operator; projection needs amr_max_level=0.
 -divergence_cleaning            1
 # Artificial viscosity switches are ignored for O2 with minmod or MC (limiter != 0).
 # Linear artificial viscosity: 0=off, 1=on.

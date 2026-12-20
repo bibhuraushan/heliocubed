@@ -201,6 +201,8 @@ inline void runCubedSphereAMR()
                 }
                 const double cflDt=simulation.timestep(time);
                 dt=std::min(convergence ? fixedDt : cflDt,maximum-time);
+                if(ParseInputs::uses_glm() && (iteration==simulation.restartIteration+1 || iteration%100==0))
+                    pout(0)<<"GLM c_h = "<<simulation.glmSpeed()/1.0e5<<" km/s at iteration "<<iteration<<std::endl;
                 const double rusanovEnd=simulation.cmeRusanovEndTime();
                 const bool cmeRusanov=riemannSolver==2 && time<rusanovEnd;
                 const bool reachesRusanovEnd=cmeRusanov && rusanovEnd-time<=dt;

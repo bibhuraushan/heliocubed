@@ -88,6 +88,38 @@ public:
     using ScalarLevel=MBLevelBoxData<double,1,HOST>;
     using Register=MBLevelFluxRegister<double,NUMCOMPS,HOST>;
     static bool fourthOrder() {return ParseInputs::get_spatial_order()==4;}
+    // GLM cleaning scalar of one level (divergence_cleaning 2 or 3). <psi> is
+    // an unweighted cell average, advanced in the same stages as the state.
+    struct GLMLevel
+    {
+        ScalarLevel psi,stage,rhs,first;   // Valid cells.
+        ScalarLevel donor,filled;          // Interpolation donor; operator input with every ghost cell.
+        ScalarLevel inverseMinWidth;       // 1/min_d(dx_d), for the damping.
+        double maxInverseWidthSum=0;       // Largest sum_d 1/dx_d, for the cleaning speed.
+        std::unique_ptr<ScalarLevel> old,predictor,extrapolatedFirst;
+        std::array<std::unique_ptr<ScalarLevel>,4> rk;
+        std::unique_ptr<ScalarLevel> restricted,coarseSource;
+        std::unique_ptr<AMRTransferCopier<1>> restrictionCopy;
+        std::unique_ptr<AMRTransferCopier<1,true>> coarseCopy;
+        Stencil<double> average;
+
+        GLMLevel(const MBDisjointBoxLayout& grid,OP::OpT& op,Point donorGhost,Point filledGhost,Point ratio)
+            :psi(grid,Point::Zeros()),stage(grid,Point::Zeros()),rhs(grid,Point::Zeros()),first(grid,Point::Zeros()),
+             donor(grid,donorGhost),filled(grid,amrPatchGhosts(filledGhost)),
+             inverseMinWidth(grid,Point::Zeros()),average(Stencil<double>::AvgDown(ratio))
+        {
+            for(auto* data : {&psi,&stage,&rhs,&first,&donor,&filled}) amrSetValLocal(*data,0);
+            for(auto index : grid)
+            {
+                Scalar sum(grid[index]);
+                op[index].glmInverseWidths(inverseMinWidth[index],sum);
+                for(auto p : grid[index]) maxInverseWidthSum=std::max(maxInverseWidthSum,sum(p));
+            }
+#ifdef PR_MPI
+            MPI_Allreduce(MPI_IN_PLACE,&maxInverseWidthSum,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+#endif
+        }
+    };
     struct GridLevel
     {
         unsigned number;
@@ -118,6 +150,7 @@ public:
         std::vector<AMRRefinementMask> tagMasks;
         Stencil<double> restrictionStencil;
         std::unique_ptr<Level> extrapolatedFirst;
+        std::unique_ptr<GLMLevel> glm;
         std::vector<std::unique_ptr<Array<State,DIM>>> initialFlux;
         bool firstStageUsed=false;
         double startTime=0,stepDt=0,preparedTime=0;
@@ -191,6 +224,8 @@ public:
 #ifdef PR_MPI
             MPI_Allreduce(MPI_IN_PLACE,&boundaryInverseWidth,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
 #endif
+            if(ParseInputs::uses_glm())
+                glm=std::make_unique<GLMLevel>(grid,op,donor.ghost()[0],interpolationGhost,refinement);
         }
 
         static OP::LevelGeometry makeGeometry(const MBDisjointBoxLayout& layout)
@@ -301,6 +336,8 @@ public:
 
     bool insertCME(double time);
     double convergenceDt() const {return m_convergenceDt;}
+    // GLM cleaning speed of the current step (cm/s); zero without GLM.
+    double glmSpeed() const {return m_glmSpeed;}
     void setConvergenceDt(double dt) {m_convergenceDt=dt;}
     double nextCMETime() const
     {return m_cmeSchedule.inserted() ? std::numeric_limits<double>::infinity() : m_cmeSchedule.time();}
@@ -441,6 +478,10 @@ public:
     {
         double dt=std::numeric_limits<double>::max();
         m_effectiveDt.assign(numLevels(),dt);
+        // One cleaning speed for the hierarchy: the largest whose waves meet
+        // on every level the CFL condition that limits that level's step.
+        const bool glm=ParseInputs::uses_glm();
+        double cleaningSpeed=std::numeric_limits<double>::max();
         const double cfl=m_cmeSchedule.cfl(time,ParseInputs::get_CFL(),
             ParseInputs::get_input_Riemann_solver_type()==2 ? .5 : 1.);
         for(auto* grid : levels())
@@ -448,7 +489,10 @@ public:
             OP::GeometryScope geometry(grid->geometry);
             if(fourthOrder())
             {
-                m_effectiveDt[grid->number]=cfl*OP::dtCFL(grid->state,grid->interp,grid->volume);
+                const double unitDt=OP::dtCFL(grid->state,grid->interp,grid->volume);
+                m_effectiveDt[grid->number]=cfl*unitDt;
+                if(glm) cleaningSpeed=std::min(cleaningSpeed,
+                    ParseInputs::get_glm_ch_factor()/(unitDt*grid->glm->maxInverseWidthSum));
                 continue;
             }
             if(!grid->cflScale)
@@ -475,6 +519,12 @@ public:
         {
             const double factor=ParseInputs::get_amr_subcycling() ? maxRatio(m_ratios[l-1]) : 1;
             m_effectiveDt[l-1]=std::min(m_effectiveDt[l-1],factor*m_effectiveDt[l]);
+        }
+        if(glm)
+        {
+            m_glmSpeed=ParseInputs::get_glm_ch()>0 ? ParseInputs::get_glm_ch() : cleaningSpeed;
+            if(!std::isfinite(m_glmSpeed) || !(m_glmSpeed>0))
+                throw std::runtime_error("GLM cleaning speed is not positive and finite");
         }
         return m_effectiveDt[0];
     }
@@ -521,7 +571,10 @@ public:
     void averageDown()
     {
         for(unsigned l=numLevels()-1;l>0;--l)
+        {
             restrictTo(l,level(l).state,level(l-1).state);
+            if(level(l).glm) restrictPsi(l,level(l).glm->psi,level(l-1).glm->psi);
+        }
     }
 
     void write(int iteration,double time,double dt,bool checkpoint)
@@ -540,7 +593,11 @@ public:
         }
         int number=0;
         for (auto* level : levels())
+        {
+            // GLM psi is a separate file; a restart without it starts from psi = 0.
+            if(level->glm) h5.writeMBLevel(level->glm->psi,prefix+"_L"+std::to_string(number)+"_psi");
             h5.writeMBLevel(level->state,prefix+"_L"+std::to_string(number++));
+        }
         int manifestError=0;
         if (checkpoint && procID()==0)
         {
@@ -581,7 +638,11 @@ public:
                 {
                     std::remove((m_checkpoints.front().first+".amr").c_str());
                     for(unsigned level=0;level<m_checkpoints.front().second;++level)
+                    {
                         std::remove((m_checkpoints.front().first+"_L"+std::to_string(level)+".hdf5").c_str());
+                        if(ParseInputs::uses_glm())
+                            std::remove((m_checkpoints.front().first+"_L"+std::to_string(level)+"_psi.hdf5").c_str());
+                    }
                 }
                 m_checkpoints.erase(m_checkpoints.begin());
             }
@@ -609,6 +670,12 @@ private:
     }
 
     void prepareFourthOrder(GridLevel&,const Level&,double,GridLevel*,bool=false);
+    // GLM psi on the hierarchy (MHD_AMRGLM.H). Each is a no-op without GLM.
+    void preparePsi(GridLevel&,const ScalarLevel&,GridLevel*);
+    void restrictPsi(unsigned,const ScalarLevel&,ScalarLevel&);
+    void prolongPsi(GridLevel&,GridLevel&,Point);
+    void dampPsi(double);
+    void readPsi(const std::string&);
     void prolongFourthOrder(GridLevel&,GridLevel&,Point);
     void advanceRungeKuttaSynchronous(double,double,int);
     void advanceExtrapolated(double,double,int);
@@ -634,6 +701,7 @@ private:
     std::vector<std::unique_ptr<Register>> m_registers;
     std::vector<Region> m_regions;
     std::vector<double> m_effectiveDt;
+    double m_glmSpeed=0;
     std::vector<int> m_extrapolationSubsteps;
     bool m_captureInitial=false,m_reuseInitial=false;
     std::vector<std::pair<std::string,unsigned>> m_checkpoints;
@@ -713,6 +781,7 @@ private:
             // physical time. Reuse its initial derivative and reconciled faces;
             // accumulate their branch-specific time weights below as before.
             amrCopyValid(*grid.extrapolatedFirst,grid.rhs);
+            if(grid.glm) amrCopyValid(*grid.glm->extrapolatedFirst,grid.glm->rhs);
             for(unsigned local=0;local<grid.flux.size();++local)
                 for(int d=0;d<DIM;++d) (*grid.initialFlux[local])[d].copyTo((*grid.flux[local])[d]);
         }
@@ -720,6 +789,12 @@ private:
         {
             amrCopyValid(grid.state,grid.stage);
             if(stage) grid.stage.increment(l+1<numLevels() ? *grid.predictor : grid.first,grid.stepDt);
+            if(grid.glm)
+            {
+                auto& glm=*grid.glm;
+                amrCopyValid(glm.psi,glm.stage);
+                if(stage) glm.stage.increment(l+1<numLevels() ? *glm.predictor : glm.first,grid.stepDt);
+            }
             if(l)
             {
                 if(!m_extrapolationSubsteps.empty())
@@ -727,7 +802,15 @@ private:
                 else prepareAtTime(l-1,time);
             }
             prepare(grid,grid.stage,time,l ? &level(l-1) : nullptr);
+            if(grid.glm) preparePsi(grid,grid.glm->stage,l ? &level(l-1) : nullptr);
             evaluate(grid);
+            if(first && m_captureInitial && grid.glm)
+            {
+                auto& glm=*grid.glm;
+                if(!glm.extrapolatedFirst)
+                    glm.extrapolatedFirst=std::make_unique<ScalarLevel>(grid.layout,Point::Zeros());
+                amrCopyValid(glm.rhs,*glm.extrapolatedFirst);
+            }
             if(first && m_captureInitial)
             {
                 if(!grid.extrapolatedFirst)
@@ -749,6 +832,7 @@ private:
         if(!stage)
         {
             amrCopyValid(grid.rhs,grid.first);
+            if(grid.glm) amrCopyValid(grid.glm->rhs,grid.glm->first);
             grid.firstStageUsed=true;
             // Children can reuse this preparation at the start of the step.
             grid.preparedTime=time;grid.timeInterpolated=true;
@@ -768,6 +852,13 @@ private:
             if(!grid.old) grid.old=std::make_unique<Level>(grid.layout,Point::Zeros());
             if(!grid.predictor) grid.predictor=std::make_unique<Level>(grid.layout,Point::Zeros());
             amrCopyValid(grid.state,*grid.old);
+            if(grid.glm)
+            {
+                auto& glm=*grid.glm;
+                if(!glm.old) glm.old=std::make_unique<ScalarLevel>(grid.layout,Point::Zeros());
+                if(!glm.predictor) glm.predictor=std::make_unique<ScalarLevel>(grid.layout,Point::Zeros());
+                amrCopyValid(glm.psi,*glm.old);
+            }
             auto& reg=*m_registers[l];
             reg.initCoarseRegisters();reg.initFineRegisters();reg.initIncrement();
             const double fraction=dt/m_effectiveDt[l+1];
@@ -789,6 +880,13 @@ private:
             accumulateInterfaceFlux(l,true,0.5*(dt-child.stepDt));
             applyReflux(l,*grid.predictor,2.0/dt,time,"predictor");
             restrictTo(l+1,l+2<numLevels() ? *child.predictor : child.first,*grid.predictor);
+            if(grid.glm)
+            {
+                // psi has no flux to reconcile: its composite derivative is the
+                // coarse one, replaced by the fine average where refined.
+                amrCopyValid(grid.glm->first,*grid.glm->predictor);
+                restrictPsi(l+1,l+2<numLevels() ? *child.glm->predictor : child.glm->first,*grid.glm->predictor);
+            }
             reg.initCoarseRegisters();reg.initFineRegisters();reg.initIncrement();
             accumulateInterfaceFlux(l,false,0.5*dt);
             accumulateInterfaceFlux(l,true,0.5*child.stepDt);
@@ -802,6 +900,11 @@ private:
         evaluateStage(l,1,grid.startTime+grid.stepDt);
         grid.state.increment(grid.first,0.5*grid.stepDt);
         grid.state.increment(grid.rhs,0.5*grid.stepDt);
+        if(grid.glm)
+        {
+            grid.glm->psi.increment(grid.glm->first,0.5*grid.stepDt);
+            grid.glm->psi.increment(grid.glm->rhs,0.5*grid.stepDt);
+        }
         if(l+1<numLevels())
         {
             completeStep(l+1);
@@ -815,6 +918,7 @@ private:
             // this interface only after every descendant reaches the endpoint.
             applyReflux(l,grid.state,1.0,grid.startTime+grid.stepDt,"synchronize");
             restrictTo(l+1,level(l+1).state,grid.state);
+            if(grid.glm) restrictPsi(l+1,level(l+1).glm->psi,grid.glm->psi);
         }
         grid.timeInterpolated=false;
     }
@@ -855,7 +959,10 @@ private:
     void prepareStates(double time)
     {
         for(unsigned l=0;l<numLevels();++l)
+        {
             prepare(level(l),level(l).state,time,l ? &level(l-1) : nullptr);
+            if(level(l).glm) preparePsi(level(l),level(l).glm->psi,l ? &level(l-1) : nullptr);
+        }
     }
 
     void writeGridSummary(const char* event,double time,double seconds=-1,bool changed=false) const
@@ -1069,6 +1176,7 @@ private:
             h5.readMBLevel(level(l).state,prefix+"_L"+std::to_string(l));
             if(!OP::validConservedState(level(l).state)) throw std::runtime_error("Invalid AMR restart state");
         }
+        readPsi(prefix);
     }
 
     static std::vector<int> ratioList(std::string text,unsigned count,const char* name,int minimum=1)
@@ -1462,9 +1570,11 @@ private:
             }
             if(fourthOrder() && ParseInputs::get_spatial_operator()==2)
                 for(int d=0;d<DIM;++d) (*level.flux[local])[d].setVal(0);
+            if(level.glm) op.setGLMStage(&level.glm->filled[index],&level.glm->rhs[index],m_glmSpeed);
             op(level.rhs[index],*level.flux[local],level.primitive[index],1.0,1.0,-1,!fourthOrder(),
                 maskFaces ? level.activeFaces[local].get() : nullptr);
             op.setSharedPanelStates(nullptr);
+            op.setGLMStage(nullptr,nullptr,0);
             if(fourthOrder() && (ParseInputs::get_linear_viscosity() || ParseInputs::get_nonlinear_viscosity()))
             {
                 Array<State,DIM> viscosity;
@@ -1646,6 +1756,11 @@ private:
             grid->restricted.reset();grid->coarseMapped2.reset();
             grid->coarseSource2.reset();grid->coarseSource4.reset();
             grid->coveredCells.reset();grid->activeFaces.clear();
+            if(grid->glm)
+            {
+                grid->glm->restrictionCopy.reset();grid->glm->coarseCopy.reset();
+                grid->glm->restricted.reset();grid->glm->coarseSource.reset();
+            }
         }
         m_effectiveDt.clear();
     }
@@ -1688,12 +1803,17 @@ private:
                 // Ancestor data must already be prepared at this synchronized
                 // time, including when an intermediate sparse level changes.
                 for(unsigned p=0;p<l;++p)
+                {
                     prepare(level(p),level(p).state,time,p ? &level(p-1) : nullptr);
+                    if(level(p).glm) preparePsi(level(p),level(p).glm->psi,p ? &level(p-1) : nullptr);
+                }
                 prolong(*replacement,level(l-1),m_ratios[l-1]);
+                if(replacement->glm) prolongPsi(*replacement,level(l-1),m_ratios[l-1]);
             }
             if(l<numLevels())
             {
                 level(l).state.copyTo(replacement->state);
+                if(replacement->glm) level(l).glm->psi.copyTo(replacement->glm->psi);
                 m_levels[l]=std::move(replacement);
             }
             else m_levels.push_back(std::move(replacement));
@@ -1817,6 +1937,7 @@ inline void runCubedSphereAMR()
 #ifdef PR_AMR
 #include "MHD_AMRRungeKutta.H"
 #include "MHD_AMRFourthOrder.H"
+#include "MHD_AMRGLM.H"
 #include "MHD_AMRDiagnostics.H"
 #include "MHD_AMRSlices.H"
 namespace HelioCubed
