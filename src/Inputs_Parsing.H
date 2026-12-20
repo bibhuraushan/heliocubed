@@ -86,6 +86,10 @@ private:
     // Nonradial pulse (init_condition_type 4/5), as fractions of outer-inner radius.
     double nonradial_pulse_center = 0.5; // center radius = inner + center*(outer-inner)
     double nonradial_pulse_radius = 0.2; // pulse support radius = radius*(outer-inner)
+    // Optional second, identical pulse (same center radius and size) at a given direction.
+    int nonradial_pulse_count = 1; // 1 or 2
+    double nonradial_pulse2_longitude = 0.0; // degrees, measured from +x toward +y
+    double nonradial_pulse2_latitude = 0.0; // degrees, measured from the x-y plane toward +z
     // Default to the largest supported iteration cadence without overflowing int.
     int write_cadence = std::numeric_limits<int>::max();
     int slice_cadence = std::numeric_limits<int>::max();
@@ -228,6 +232,9 @@ public:
     static double get_strength() {return getInstance().strength;}
     static double get_nonradial_pulse_center() {return getInstance().nonradial_pulse_center;}
     static double get_nonradial_pulse_radius() {return getInstance().nonradial_pulse_radius;}
+    static int get_nonradial_pulse_count() {return getInstance().nonradial_pulse_count;}
+    static double get_nonradial_pulse2_longitude() {return getInstance().nonradial_pulse2_longitude;}
+    static double get_nonradial_pulse2_latitude() {return getInstance().nonradial_pulse2_latitude;}
     static int get_write_cadence() {return getInstance().write_cadence;}
     static int get_slice_cadence() {return getInstance().slice_cadence;}
     static double get_write_time_cadence() {return getInstance().write_time_cadence;}
@@ -377,6 +384,9 @@ public:
         args.add("strength", strength);
         args.add("nonradial_pulse_center", nonradial_pulse_center);
         args.add("nonradial_pulse_radius", nonradial_pulse_radius);
+        args.add("nonradial_pulse_count", nonradial_pulse_count);
+        args.add("nonradial_pulse2_longitude", nonradial_pulse2_longitude);
+        args.add("nonradial_pulse2_latitude", nonradial_pulse2_latitude);
         args.add("write_cadence", write_cadence);
         args.add("slice_cadence", slice_cadence);
         args.add("write_time_cadence", write_time_cadence);
@@ -541,6 +551,12 @@ public:
             throw std::invalid_argument(
                 "nonradial_pulse_center/radius must keep the pulse strictly inside the shell: "
                 "0 < center-radius and center+radius < 1.");
+        }
+        if (nonradial_pulse_count != 1 && nonradial_pulse_count != 2) {
+            throw std::invalid_argument("nonradial_pulse_count must be 1 or 2.");
+        }
+        if (!(std::abs(nonradial_pulse2_latitude) <= 90.0)) {
+            throw std::invalid_argument("nonradial_pulse2_latitude must lie in [-90, 90] degrees.");
         }
         if (spatial_order != 2 && spatial_order != 4) {
             throw std::invalid_argument("spatial_order must be 2 or 4.");
@@ -1027,6 +1043,9 @@ public:
         pout(0) << "strength: " << strength << endl;
         pout(0) << "nonradial_pulse_center: " << nonradial_pulse_center << endl;
         pout(0) << "nonradial_pulse_radius: " << nonradial_pulse_radius << endl;
+        pout(0) << "nonradial_pulse_count: " << nonradial_pulse_count << endl;
+        pout(0) << "nonradial_pulse2_longitude: " << nonradial_pulse2_longitude << endl;
+        pout(0) << "nonradial_pulse2_latitude: " << nonradial_pulse2_latitude << endl;
         pout(0) << "write_cadence: " << write_cadence << endl;
         pout(0) << "slice_cadence: " << slice_cadence << endl;
         pout(0) << "write_time_cadence: " << write_time_cadence << endl;

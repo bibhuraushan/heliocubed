@@ -84,7 +84,10 @@ void f_nonRadialSphericalWaveInit_F(
     double a_r0,
     double a_r1,
     double a_centerFraction,
-    double a_radiusFraction)
+    double a_radiusFraction,
+    int a_pulseCount,
+    double a_pulse2Longitude,
+    double a_pulse2Latitude)
 {
   const T p0 = c_TEST_P0;
   const T rho0 = c_TEST_RHO0;
@@ -113,6 +116,28 @@ void f_nonRadialSphericalWaveInit_F(
   if (q < 1.0)
   {
     amplitude = eps*pow(cos(0.5*M_PI*q), 6);
+  }
+
+  // Optional second pulse with the same center radius, size and shape, in the
+  // direction (longitude, latitude). The supports must not overlap; the inputs
+  // are chosen so that they are far apart. With one pulse nothing changes.
+  if (a_pulseCount > 1)
+  {
+    const T center2[DIM] = {
+        centerRadius*cos(a_pulse2Latitude)*cos(a_pulse2Longitude),
+        centerRadius*cos(a_pulse2Latitude)*sin(a_pulse2Longitude),
+        centerRadius*sin(a_pulse2Latitude)};
+    T distance2b = 0.0;
+    for (int dir = 0; dir < DIM; ++dir)
+    {
+      const T d = a_Xcart(dir) - center2[dir];
+      distance2b += d*d;
+    }
+    const T q2 = sqrt(distance2b)/waveRadius;
+    if (q2 < 1.0)
+    {
+      amplitude += eps*pow(cos(0.5*M_PI*q2), 6);
+    }
   }
 
   const T rho = rho0*(1.0 + amplitude);

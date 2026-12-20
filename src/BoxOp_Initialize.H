@@ -115,6 +115,9 @@ initialize(State& a_W,
   {
     double pulseCenter = ParseInputs::get_nonradial_pulse_center();
     double pulseRadius = ParseInputs::get_nonradial_pulse_radius();
+    int pulseCount = ParseInputs::get_nonradial_pulse_count();
+    double pulse2Longitude = ParseInputs::get_nonradial_pulse2_longitude()*M_PI/180.0;
+    double pulse2Latitude = ParseInputs::get_nonradial_pulse2_latitude()*M_PI/180.0;
     forallInPlace_p(
         f_nonRadialSphericalWaveInit,
         a_W,
@@ -123,7 +126,10 @@ initialize(State& a_W,
         innerRadius,
         outerRadius,
         pulseCenter,
-        pulseRadius);
+        pulseRadius,
+        pulseCount,
+        pulse2Longitude,
+        pulse2Latitude);
     if (isConstantMagneticFieldTest(init_condition_type))
     {
       forallInPlace_p(
