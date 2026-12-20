@@ -149,7 +149,18 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::operator()
   
   BoxData<T,DIM,MEM,DIM> A_matrix0(bx);
 
-  const bool powellEnabled = ParseInputs::get_divergence_cleaning() == 1;
+  const bool powellEnabled = ParseInputs::uses_powell_source();
+  // GLM cleaning: StageLevel binds this patch's stage psi. The cached
+  // exact-background evaluation of the magnetized tests carries no psi.
+  const bool glmEnabled = m_glmPsi != nullptr && !evaluatingBackground;
+  BoxData<T,1,MEM> glmPsiCells;
+  if (glmEnabled)
+  {
+    if (!m_glmRhs || !m_glmPsi->box().containsBox(W.box()))
+      throw std::runtime_error("GLM psi lacks the ghost cells of the operator stencil");
+    glmPsiCells.define(W.box());
+    m_glmPsi->copyTo(glmPsiCells);
+  }
   // One source halo supplies the cell-average product in DivBPowell2.
   // The existing primitive ghosts cover its face reconstruction/products.
   BoxData<T,1,MEM> minusJDivB(a_Rhs.box().grow(1), T(0));
@@ -200,7 +211,7 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::operator()
       spreadSlice(A_matrix);
       if (dir == 0) A_matrix.copyTo(A_matrix0);
 
-      if (powellEnabled)
+      if (powellEnabled || glmEnabled)
       {
         const Box powellMetricBox = minusJDivB.box().extrude(dir).grow(
             2*(Point::Ones()-Point::Basis(dir)));
@@ -350,6 +361,11 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::operator()
           }
         },fluxdir,fluxdir_L,fluxdir_R,fluxdir_Diss);
 
+      // Common to both face states; part of the reconciled block-boundary flux.
+      if (glmEnabled)
+        glmMagneticFlux(fluxdir,glmPsiCells,WFace_L,WFace_R,deta,adjDrDir,
+                        ntrow,faceBarBox,dir);
+
       // Save fluxes, update RHS.
       if (!fullFlux) { fluxdir.copyTo(a_fluxes[dir]); }
       T dxInv = -a_scale/(this->dx()[dir]);
@@ -381,6 +397,9 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::operator()
       }
 
     }
+
+  // d<psi>/dt = c_h^2 <-J div(B)>/<J>, from the same discrete divergence.
+  if (glmEnabled) glmPsiRate(*m_glmRhs,minusJDivB,dVolr,m_glmCh);
 
   // Multiply -J*div(B) by the remaining Powell terms for the mapped RHS.
   if (powellEnabled)
@@ -1000,9 +1019,23 @@ StageLevel(MBLevelBoxData<T,NUMCOMPS,MEM>& a_k,
     if constexpr (MEM == HOST)
       if(usesSecondOrderPrimitives())
         eulerOp[dit].m_panelStates=&geometry.secondOrderPanelStates->adjacent[panelPatch];
+    if constexpr (MEM == HOST && std::is_same<T,double>::value)
+    {
+      if (ParseInputs::uses_glm())
+      {
+        auto& glm = HelioCubed::glmStage();
+        if (!glm.psi || !glm.rhs)
+          throw std::runtime_error("GLM cleaning: the level integrator did not bind psi");
+        eulerOp[dit].m_glmPsi = &(*glm.psi)[dit];
+        eulerOp[dit].m_glmRhs = &(*glm.rhs)[dit];
+        eulerOp[dit].m_glmCh = glm.ch;
+      }
+    }
     eulerOp[dit](k_i, fluxes, USph_i, 1.0, 1.0, -1,
         usesSecondOrderPrimitives());
     eulerOp[dit].m_panelStates=nullptr;
+    eulerOp[dit].m_glmPsi=nullptr;
+    eulerOp[dit].m_glmRhs=nullptr;
     ++panelPatch;
     auto dx = eulerOp[dit].dx();
     Box blockBox = layout.getBlock(block).domain().box();

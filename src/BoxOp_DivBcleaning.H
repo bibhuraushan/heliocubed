@@ -313,3 +313,192 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::computeDivB(
         a_divB(0) = -a_minusJDivB(0)/(a_deta(0)*a_dVolr(0));
       },a_divB,minusJDivB,detaCell,dVolr);
 }
+
+// ====================================================================================
+// GLM (Dedner) cleaning.
+// ====================================================================================
+template<typename T, typename MAP, MemType MEM>
+inline void
+BoxOp_EulerCubedSphere<T,MAP,MEM>::glmMagneticFlux(
+    State& a_flux,
+    const BoxData<T,1,MEM>& a_psiCells,
+    const State& a_WFace_L,
+    const State& a_WFace_R,
+    const BoxData<T,1,MEM>& a_deta,
+    const BoxData<T,1,MEM>& a_adjDrDir,
+    const BoxData<T,DIM,MEM>& a_ntrow,
+    const Box& a_faceBarBox,
+    int a_dir) const
+{
+  PR_TIME("BoxOp_EulerCubedSphere::glmMagneticFlux()");
+  // Fourth-order face average and second-order face value of psi, exactly as
+  // W and WBar are carried to faces.
+  BoxData<T,1,MEM> psi = Stencil<T>::CellToFace(a_dir)(a_psiCells);
+  BoxData<T,1,MEM> psiBar =
+      Stencil<T>::CellToFace(a_dir,Side::Lo,2)(a_psiCells,a_faceBarBox);
+
+  T halfCh = T(0.5)*m_glmCh;
+  int dir = a_dir;
+  // GLM Riemann value psi* = psi - (c_h/2)(B_nR - B_nL). The left and right
+  // states coincide unless the limiter or Roe repair separated them. The
+  // normal component is detA*W(B_dir)/|adj(A) row|.
+  forallInPlace([] PROTO_LAMBDA(
+      Var<T,1,MEM>& a_psi,
+      const Var<T,NUMCOMPS,MEM>& a_L,
+      const Var<T,NUMCOMPS,MEM>& a_R,
+      const Var<T,1,MEM>& a_det,
+      const Var<T,DIM,MEM>& a_n,
+      T a_halfCh,
+      int a_d)
+    {
+      const T norm = sqrt(a_n(0)*a_n(0) + a_n(1)*a_n(1) + a_n(2)*a_n(2));
+      a_psi(0) -= a_halfCh*(a_R(iBX+a_d) - a_L(iBX+a_d))*a_det(0)/norm;
+    },psi,a_WFace_L,a_WFace_R,a_deta,a_ntrow,halfCh,dir);
+
+  // psi I contributes psi*N_d to the Cartesian magnetic flux, the same
+  // identity-tensor product as the pressure force in primToMappedFlux:
+  // <adjDr psi> adj(A)_d + (1/12) sum_t D_t(adjDr psiBar) D_t(adj(A)_d).
+  BoxData<T,1,MEM> radialPsiBar = psiBar*a_adjDrDir;
+  BoxData<T,1,MEM> average = _faceProduct(a_adjDrDir,psi,a_adjDrDir,psiBar,a_dir);
+  const Box required = a_flux.box();
+  if (!average.box().containsBox(required))
+    throw std::runtime_error("GLM psi face product does not cover the flux box");
+  BoxData<T,DIM,MEM> force(required, T(0));
+  for (int transverse = 0; transverse < DIM; ++transverse)
+  {
+    if (transverse == a_dir) continue;
+    const Stencil<T> difference = 0.5*Shift::Basis(transverse,1)
+        - 0.5*Shift::Basis(transverse,-1);
+    BoxData<T,1,MEM> dpsi = difference(radialPsiBar);
+    BoxData<T,DIM,MEM> dn = difference(a_ntrow);
+    if (!dpsi.box().containsBox(required) || !dn.box().containsBox(required))
+      throw std::runtime_error("GLM psi transverse correction does not cover the flux box");
+    for (int component = 0; component < DIM; ++component)
+    {
+      auto output = slice(force,component);
+      output.incrementProduct(dpsi,slice(dn,component),T(1.0/12.0));
+    }
+  }
+  for (int component = 0; component < DIM; ++component)
+  {
+    auto output = slice(force,component);
+    output.incrementProduct(average,slice(a_ntrow,component));
+  }
+  auto fluxB = slice<T,NUMCOMPS,DIM,MEM>(a_flux,iBX);
+  fluxB += force;
+}
+
+template<typename T, typename MAP, MemType MEM>
+inline void
+BoxOp_EulerCubedSphere<T,MAP,MEM>::glmPsiRate(
+    BoxData<T,1,MEM>& a_rate,
+    const BoxData<T,1,MEM>& a_minusJDivB,
+    const BoxData<T,1,MEM>& a_dVolr,
+    T a_ch) const
+{
+  PR_TIME("BoxOp_EulerCubedSphere::glmPsiRate()");
+  const Box valid = a_rate.box();
+  const Box source = valid.grow(1);
+  if (!a_minusJDivB.box().containsBox(source) || !a_dVolr.box().containsBox(source))
+    throw std::runtime_error("GLM psi rate needs -J div(B) and dVolr on one ghost layer");
+  // J = detA*dVolr is separable, so <J> is the product of the two averages.
+  BoxData<T,1,MEM> detA = CubedSphereShell::detA<T,MEM>(source,this->dx()[1],0);
+  BoxData<T,1,MEM> J(source), quotientBar(source);
+  forallInPlace([] PROTO_LAMBDA(
+      Var<T,1,MEM>& a_J,
+      Var<T,1,MEM>& a_q,
+      const Var<T,1,MEM>& a_numerator,
+      const Var<T,1,MEM>& a_det,
+      const Var<T,1,MEM>& a_volume)
+    {
+      a_J(0) = a_det(0)*a_volume(0);
+      a_q(0) = a_numerator(0)/a_J(0);
+    },J,quotientBar,a_minusJDivB,detA,a_dVolr);
+  T ch2 = a_ch*a_ch;
+  // <N/J> = (<N> - (1/12) sum_d D_d(qbar) D_d(<J>))/<J> + O(h^4).
+  BoxData<T,1,MEM> correction(valid, T(0));
+  for (int d = 0; d < DIM; ++d)
+  {
+    BoxData<T,1,MEM> dq = Stencil<T>::Derivative(1,d)(quotientBar);
+    BoxData<T,1,MEM> dJ = Stencil<T>::Derivative(1,d)(J);
+    correction.incrementProduct(dq,dJ);
+  }
+  forallInPlace([] PROTO_LAMBDA(
+      Var<T,1,MEM>& a_out,
+      const Var<T,1,MEM>& a_numerator,
+      const Var<T,1,MEM>& a_correction,
+      const Var<T,1,MEM>& a_J,
+      T a_ch2)
+    {
+      a_out(0) = a_ch2*(a_numerator(0) - a_correction(0)/T(12))/a_J(0);
+    },a_rate,a_minusJDivB,correction,J,ch2);
+}
+
+template<typename T, typename MAP, MemType MEM>
+inline void
+BoxOp_EulerCubedSphere<T,MAP,MEM>::glmInverseWidths(
+    BoxData<T,1,MEM>& a_inverseMin,
+    BoxData<T,1,MEM>& a_inverseSum) const
+{
+  const Box bx = this->box();
+  const T dxiR = this->dx()[0];
+  const T dxiPerp = this->dx()[1];
+  const int block = this->block();
+  BoxData<T,DIM,MEM> Dr(bx), adjDr(bx);
+  BoxData<T,1,MEM> radius(bx), dVolr(bx);
+  radialMetrics(radius,Dr,adjDr,dVolr,bx);
+  a_inverseMin.setVal(0);
+  a_inverseSum.setVal(0);
+  for (int dir = 0; dir < DIM; ++dir)
+  {
+    BoxData<T,1,MEM> adjDrDir = slice(adjDr,dir);
+    BoxData<T,1,MEM> deta = CubedSphereShell::detA<T,MEM>(bx,dxiPerp,dir);
+    BoxData<T,DIM,MEM> ntrow = CubedSphereShell::adjA<T,MEM>(bx,dxiPerp,block,dir);
+    BoxData<T,1,MEM> width(bx);
+    // The same physical widths that dtInv uses for the CFL condition.
+    forallInPlace(f_dx,width,ntrow,adjDrDir,deta,dVolr,Dr,dxiPerp,dxiR,dir);
+    forallInPlace([] PROTO_LAMBDA(
+        Var<T,1,MEM>& a_min,
+        Var<T,1,MEM>& a_sum,
+        const Var<T,1,MEM>& a_width)
+      {
+        const T inverse = T(1)/a_width(0);
+        a_sum(0) += inverse;
+        if (inverse > a_min(0)) a_min(0) = inverse;
+      },a_inverseMin,a_inverseSum,width);
+  }
+}
+
+template<typename T, typename MAP, MemType MEM>
+inline void
+BoxOp_EulerCubedSphere<T,MAP,MEM>::fillPsiRadialBoundaries(
+    MBLevelBoxData<T,1,MEM>& a_psi)
+{
+  PR_TIMERS("BoxOp_EulerCubedSphere::fillPsiRadialBoundaries()");
+  const auto& layout = a_psi.layout();
+  const bool zeroInner = ParseInputs::get_glm_psi_inner_bc() == 1;
+  for (auto index : layout)
+  {
+    const Box block = layout.getBlock(layout.block(index)).domain().box();
+    auto& data = a_psi[index];
+    const Box storage = data.box();
+    for (int side = 0; side < 2; ++side)
+    {
+      const int edge = side == 0 ? block.low()[0] : block.high()[0];
+      const int layers = side == 0 ? edge - storage.low()[0]
+                                   : storage.high()[0] - edge;
+      if (layers <= 0) continue;
+      // The edge layer already holds its angular ghosts, so the copies also
+      // fill the radial/angular corners.
+      Point low = storage.low(), high = storage.high();
+      low[0] = edge;
+      high[0] = edge;
+      const Box layer(low,high);
+      BoxData<T,1,MEM> source(layer);
+      data.copyTo(source);
+      if (side == 0 && zeroInner) source.setVal(0);
+      for (int i = 1; i <= layers; ++i)
+        source.copyTo(data,layer,Point::Basis(0)*(side == 0 ? -i : i));
+    }
+  }
+}

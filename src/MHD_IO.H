@@ -899,11 +899,12 @@ void writeTecplotSlice_spherical(
 // discrete div(B) is not zero. Fpar = |B||div B|/(4 pi) uses the Powell
 // operator's div(B); Fperp = |(curl B) x B|/(4 pi) is the Lorentz force.
 // Units: div B in G/cm, forces in dyn/cm^3, physical cgs in every case.
-constexpr unsigned int c_numDivBDiagnostics = 4;
+// psi is the GLM cleaning scalar (G cm/s), cell averages; zero without GLM.
+constexpr unsigned int c_numDivBDiagnostics = 5;
 
 inline std::vector<std::string> divBDiagnosticNames()
 {
-  return {"divB", "Fpar", "Fperp", "Fpar_over_Fperp"};
+  return {"divB", "Fpar", "Fperp", "Fpar_over_Fperp", "psi"};
 }
 
 // Second-order Lorentz force from cell-centred Cartesian B. Differences are
@@ -949,6 +950,8 @@ void computeDivBForceDiagnostics(
     auto& BRadial = radial[dit];
     auto& divB = a_divB[dit];
     auto& out = a_diag[dit];
+    const auto* psiLevel = HelioCubed::glmStage().state;
+    const BoxData<double, 1, HOST>* psi = psiLevel ? &(*psiLevel)[dit] : nullptr;
     for (auto pt : valid)
     {
       // dB[c][d] = dB_c/dxi_d, dX[c][d] = dx_c/dxi_d (common index factor).
@@ -1001,6 +1004,7 @@ void computeDivBForceDiagnostics(
       out(pt, 1) = fPar;
       out(pt, 2) = fPerp;
       out(pt, 3) = fPar/std::max(fPerp, 1.0e-300);
+      out(pt, 4) = psi ? (*psi)(pt, 0) : 0.0;
     }
   }
 }
@@ -1629,6 +1633,9 @@ inline void ReadCheckpointState(HDF5Handler& a_h5,
   h5.setIter(iter);
   h5.writeMBLevel(a_JU, check_file_name);
   WriteCheckpointCMEState(check_file_name + ".hdf5", cme_inserted);
+  // GLM psi is a separate level; restarts without this file start from psi = 0.
+  const bool glmPsi = ParseInputs::uses_glm() && HelioCubed::glmStage().state;
+  if (glmPsi) h5.writeMBLevel(*HelioCubed::glmStage().state, check_file_name + "_psi");
   pout(0) << "Checkpoint file written at iteration " << iter << endl;
   int checkpoint_cadence = ParseInputs::get_checkpoint_cadence();
   int iter_to_delete = iter - (checkpoint_cadence*ParseInputs::get_max_checkpoint_files());
@@ -1637,6 +1644,9 @@ inline void ReadCheckpointState(HDF5Handler& a_h5,
     std::string filename_to_delete=ParseInputs::get_checkpoint_file_prefix()+"_"+std::to_string(iter_to_delete)+".hdf5";
     const char* str = filename_to_delete.c_str();
     if (procID() == 0) std::remove(str);
+    const std::string psi_to_delete = ParseInputs::get_checkpoint_file_prefix()+"_"
+        +std::to_string(iter_to_delete)+"_psi.hdf5";
+    if (glmPsi && procID() == 0) std::remove(psi_to_delete.c_str());
   }
 }
 

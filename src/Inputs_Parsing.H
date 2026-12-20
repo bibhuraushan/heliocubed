@@ -113,12 +113,16 @@ private:
     }
     int output_coordinates = 0; // Volume/slice vectors: 0=spherical, 1=Cartesian.
     int scale_data_with_r = 0; // 0: No scaling, 1: Scale with r
-    int output_divB = 0; // 0: Do not write div(B), 1: Append div(B), Fpar, Fperp and Fpar/Fperp to data and slice output
+    int output_divB = 0; // 0: Do not write div(B), 1: Append div(B), Fpar, Fperp, Fpar/Fperp and GLM psi to data and slice output
     int max_checkpoint_files = 1;
     string restart_file;
     double gamma = 1.66667; // Ratio of specific heats
     int temporal_order = 4; // Temporal order of accuracy
-    int divergence_cleaning = 1; // 0: No divergence cleaning, 1: Divergence cleaning
+    int divergence_cleaning = 1; // 0: none, 1: Powell 8-wave source, 2: Dedner mixed GLM, 3: GLM plus the Powell source
+    double glm_ch = -1.0; // GLM cleaning speed in cm/s; <= 0 sets it every step from the CFL limit
+    double glm_ch_factor = 1.0; // Adaptive c_h as a fraction (0,1] of the largest speed the timestep allows
+    double glm_alpha = 0.1; // GLM damping: psi is multiplied by exp(-glm_alpha*c_h*dt/dx_local) each step
+    int glm_psi_inner_bc = 0; // Inner radial ghost cells for psi: 0 zero gradient, 1 psi = 0
     int linear_viscosity = 1; // 0: No linear viscosity, 1: Linear viscosity
     int nonlinear_viscosity = 1; // 0: No nonlinear viscosity, 1: Nonlinear viscosity
     int viscosity_order = 5; // Linear viscosity order: 3 or 5
@@ -277,6 +281,13 @@ public:
     static const HelioCubed::AMRRefinementRegions& get_amr_refine_bounds() {return getInstance().amr_refine_bounds;}
     static int get_temporal_order() {return getInstance().temporal_order;}
     static int get_divergence_cleaning() {return getInstance().divergence_cleaning;}
+    static bool uses_powell_source()
+    {const int d = getInstance().divergence_cleaning; return d == 1 || d == 3;}
+    static bool uses_glm() {return getInstance().divergence_cleaning >= 2;}
+    static double get_glm_ch() {return getInstance().glm_ch;}
+    static double get_glm_ch_factor() {return getInstance().glm_ch_factor;}
+    static double get_glm_alpha() {return getInstance().glm_alpha;}
+    static int get_glm_psi_inner_bc() {return getInstance().glm_psi_inner_bc;}
     static bool uses_second_order_limiter()
     {return get_spatial_order() == 2 && get_limiter() != 0;}
     // The slope limiter supplies dissipation for limited O2. Apply the same switches
@@ -383,6 +394,10 @@ public:
         args.add("gamma", gamma);
         args.add("temporal_order", temporal_order);
         args.add("divergence_cleaning", divergence_cleaning);
+        args.add("glm_ch", glm_ch);
+        args.add("glm_ch_factor", glm_ch_factor);
+        args.add("glm_alpha", glm_alpha);
+        args.add("glm_psi_inner_bc", glm_psi_inner_bc);
         args.add("linear_viscosity", linear_viscosity);
         args.add("nonlinear_viscosity", nonlinear_viscosity);
         args.add("viscosity_order", viscosity_order);
@@ -566,6 +581,27 @@ public:
         }
         if (viscosity_order != 3 && viscosity_order != 5) {
             throw std::invalid_argument("viscosity_order must be 3 or 5.");
+        }
+        if (divergence_cleaning < 0 || divergence_cleaning > 3) {
+            throw std::invalid_argument("divergence_cleaning must be 0 (none), 1 (Powell), 2 (GLM) or 3 (GLM plus Powell).");
+        }
+        if (divergence_cleaning >= 2) {
+            if (spatial_order != 4 || spatial_operator != 1 || amr_max_level != 0)
+                throw std::invalid_argument("GLM cleaning (divergence_cleaning 2 or 3) is implemented only for the "
+                    "fourth-order standard operator without AMR (spatial_order 4, spatial_operator 1, amr_max_level 0).");
+            if (temporal_order != 2 && temporal_order != 3 && temporal_order != 4)
+                throw std::invalid_argument("GLM cleaning requires temporal_order 2, 3 or 4.");
+            if (!std::isfinite(glm_ch))
+                throw std::invalid_argument("glm_ch must be finite (<= 0 selects the adaptive speed).");
+            if (!(glm_ch_factor > 0.0) || !(glm_ch_factor <= 1.0))
+                throw std::invalid_argument("glm_ch_factor must be in (0,1].");
+            if (!std::isfinite(glm_alpha) || glm_alpha < 0.0)
+                throw std::invalid_argument("glm_alpha must be finite and nonnegative.");
+            if (glm_psi_inner_bc != 0 && glm_psi_inner_bc != 1)
+                throw std::invalid_argument("glm_psi_inner_bc must be 0 (zero gradient) or 1 (psi = 0).");
+            if ((convTestType == 1 || convTestType == 2) && !(glm_ch > 0.0))
+                throw std::invalid_argument("GLM convergence tests need a fixed positive glm_ch, "
+                    "identical at every resolution.");
         }
         auto geometry = cubedSphereShellGeometry();
         auto parsePreciseValue = [](const string& raw, const char* name,
@@ -1045,6 +1081,14 @@ public:
         }
         pout(0) << "temporal_order: " << temporal_order << endl;
         pout(0) << "divergence_cleaning: " << divergence_cleaning << endl;
+        if (divergence_cleaning >= 2) {
+            pout(0) << "GLM cleaning: c_h = ";
+            if (glm_ch > 0) pout(0) << glm_ch << " cm/s (fixed)";
+            else pout(0) << glm_ch_factor << " x largest stable speed (set each step)";
+            pout(0) << ", glm_alpha = " << glm_alpha
+                    << ", psi inner BC = " << (glm_psi_inner_bc ? "psi=0" : "zero gradient")
+                    << (divergence_cleaning == 3 ? ", plus Powell source" : "") << endl;
+        }
         pout(0) << "linear_viscosity: " << get_linear_viscosity() << endl;
         pout(0) << "nonlinear_viscosity: " << get_nonlinear_viscosity() << endl;
         if (uses_second_order_limiter() && (linear_viscosity || nonlinear_viscosity))

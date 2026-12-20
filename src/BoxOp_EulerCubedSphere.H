@@ -7,6 +7,7 @@
 #include "MHD_StateConversion.H"
 #include "MHD_Reconstruction.H"
 #include "MHD_SecondOrderFlux.H"
+#include "MHD_GLM.H"
 #include <array>
 #include <vector>
 
@@ -769,6 +770,35 @@ public:
                           const State& a_USph,
                           bool a_cartesianPrimitives = false) const;
 
+  // GLM (Dedner) cleaning, divergence_cleaning 2 or 3. Standard O4 operator only.
+  // Add the grad(psi) term to the mapped magnetic flux in direction a_dir.
+  // psi* = <psi> - (c_h/2)[B_n] is the GLM Riemann value; the jump [B_n]
+  // is nonzero only where the limiter separated the left and right states.
+  inline void glmMagneticFlux(State& a_flux,
+                              const BoxData<T,1,MEM>& a_psiCells,
+                              const State& a_WFace_L,
+                              const State& a_WFace_R,
+                              const BoxData<T,1,MEM>& a_deta,
+                              const BoxData<T,1,MEM>& a_adjDrDir,
+                              const BoxData<T,DIM,MEM>& a_ntrow,
+                              const Box& a_faceBarBox,
+                              int a_dir) const;
+
+  // d<psi>/dt = c_h^2 <-J div(B)>/<J> on the valid patch box, using a
+  // fourth-order cell quotient. J = detA*dVolr is the mapping Jacobian.
+  inline void glmPsiRate(BoxData<T,1,MEM>& a_rate,
+                         const BoxData<T,1,MEM>& a_minusJDivB,
+                         const BoxData<T,1,MEM>& a_dVolr,
+                         T a_ch) const;
+
+  // Per valid cell: 1/min_d(dx_d) and sum_d 1/dx_d for the physical widths.
+  inline void glmInverseWidths(BoxData<T,1,MEM>& a_inverseMin,
+                               BoxData<T,1,MEM>& a_inverseSum) const;
+
+  // Radial ghost cells of psi: zero gradient, or psi = 0 at the inner
+  // boundary when glm_psi_inner_bc = 1.
+  static inline void fillPsiRadialBoundaries(MBLevelBoxData<T,1,MEM>& a_psi);
+
   // End DivB cleaning.
 
   // Gravity starts here.
@@ -920,6 +950,11 @@ private:
   mutable std::array<std::shared_ptr<SecondOrderFaceGeometry>,DIM> m_faceGeometry;
   // Uniform and AMR level drivers bind these only during patch evaluation.
   mutable const PanelStates* m_panelStates = nullptr;
+  // StageLevel binds GLM stage psi (with ghosts), its rate output and c_h
+  // for one patch evaluation only.
+  mutable const BoxData<T,1,MEM>* m_glmPsi = nullptr;
+  mutable BoxData<T,1,MEM>* m_glmRhs = nullptr;
+  mutable T m_glmCh = 0;
   struct SecondOrderBoundaryGeometry
   {
     Box box;

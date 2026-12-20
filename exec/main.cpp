@@ -206,6 +206,13 @@ int main(int argc, char *argv[])
       auto& geometry = OP::levelGeometry(layout);
       auto& map = *geometry.map;
       MBLevelBoxData<double, NUMCOMPS, HOST> JU(layout, OP::ghost());
+      // GLM cleaning scalar <psi> on valid cells; the integrator fills ghosts.
+      MBLevelBoxData<double, 1, HOST> psi;
+      if (ParseInputs::uses_glm())
+        {
+          psi.define(layout, Point::Zeros());
+          for (auto dit : layout) psi[dit].setVal(0.);
+        }
       MBLevelBoxData<double, 1, HOST> dVolrLev(layout, OP::ghost() + Point::Basis(0, 2));
       Array<double, DIM> dx;
       auto& eulerOp = *geometry.op;
@@ -298,6 +305,21 @@ int main(int argc, char *argv[])
           time = h5.time();
 		      dt = h5.dt();   
           restart_step = h5.iter();
+          if (ParseInputs::uses_glm())
+            {
+              std::string psiFile = restart_file;
+              if (psiFile.size() > 5 && psiFile.substr(psiFile.size() - 5) == ".hdf5")
+                psiFile.resize(psiFile.size() - 5);
+              psiFile += "_psi.hdf5";
+              if (std::ifstream(psiFile).good())
+                {
+                  HDF5Handler psiReader;
+                  psiReader.readMBLevel(psi, psiFile);
+                  pout(0) << "GLM psi restored from " << psiFile << endl;
+                }
+              else
+                pout(0) << "GLM psi starts from zero: " << psiFile << " not found" << endl;
+            }
           int inserted = ReadCheckpointCMEState(restart_file);
           cmeSchedule.restore(inserted,time);
           pout(0) << "Restarting from step " << restart_step << " at time " << time << " with dt " << dt << endl;
@@ -327,6 +349,7 @@ int main(int argc, char *argv[])
       insertCMEIfDue();
 
       HelioCubed::MBLevelRK<BoxOp_EulerCubedSphere, MBMap_CubedSphereShell<HOST>, double> rk4(map, iop);
+      if (ParseInputs::uses_glm()) rk4.setGLMState(&psi);
       // OP::P_floor(JU,dVolrLev,iop,layout,time,dt,gamma);
       Write_W(JU, eulerOp, iop, restart_step, time, dt, true, true);            
       if(!ParseInputs::get_jmaps().empty())
@@ -372,10 +395,13 @@ int main(int argc, char *argv[])
       auto start = chrono::steady_clock::now();
       if ((iter % ParseInputs::get_P_floor_cadence()) == 0) OP::P_floor(JU,dVolrLev,iop,layout,time,dt,gamma);
       const double stepCFL = cmeSchedule.cfl(time, ParseInputs::get_CFL(),riemannSolver==2 ? .5 : 1.);
+      // Timestep at CFL number one; sets the adaptive GLM cleaning speed.
+      double glmDtCFL = 0.0;
       if (convTestType == 0)
         {
           double dtcfl1 = OP::dtCFL(JU,iop,dVolrLev,
               CMEModel::minimumConeBoundaryDensity(ParseInputs::get_CMEs(),time));
+          glmDtCFL = dtcfl1;
           dt = dtcfl1*stepCFL;
           const double interiorRate = 1./dtcfl1;
           const double boundaryRate = CMEModel::boundaryCFLRate(interiorRate,
@@ -436,6 +462,12 @@ int main(int argc, char *argv[])
                       << " at time=" << setprecision(17) << time;
               if (cmeRusanov) pout(0) << " s, until=" << cmeRusanovEnd;
               pout(0) << " s" << setprecision(6) << endl;
+            }
+          if (ParseInputs::uses_glm())
+            {
+              const double ch = rk4.setGLMSpeed(glmDtCFL);
+              if (iter == restart_step + 1 || iter % 100 == 0)
+                pout(0) << "GLM c_h = " << ch/1.0e5 << " km/s at iteration " << iter << endl;
             }
           rk4.advance(JU, dVolrLev, dt, time, temporal_order);
           time = reachesCME ? cmeSchedule.time()
