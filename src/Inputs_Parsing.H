@@ -113,7 +113,7 @@ private:
     }
     int output_coordinates = 0; // Volume/slice vectors: 0=spherical, 1=Cartesian.
     int scale_data_with_r = 0; // 0: No scaling, 1: Scale with r
-    int output_divB = 0; // 0: Do not write div(B), 1: Append div(B) to data output
+    int output_divB = 0; // 0: Do not write div(B), 1: Append div(B), Fpar, Fperp and Fpar/Fperp to data and slice output
     int max_checkpoint_files = 1;
     string restart_file;
     double gamma = 1.66667; // Ratio of specific heats

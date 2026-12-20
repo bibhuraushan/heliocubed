@@ -893,6 +893,179 @@ void writeTecplotSlice_spherical(
 #endif
 }
 
+// Diagnostics of the divergence error written when output_divB = 1.
+// The magnetic force is div(BB - I B^2/2)/(4 pi) = (curl B) x B/(4 pi)
+// + B div(B)/(4 pi). The second term, along B, exists only because the
+// discrete div(B) is not zero. Fpar = |B||div B|/(4 pi) uses the Powell
+// operator's div(B); Fperp = |(curl B) x B|/(4 pi) is the Lorentz force.
+// Units: div B in G/cm, forces in dyn/cm^3, physical cgs in every case.
+constexpr unsigned int c_numDivBDiagnostics = 4;
+
+inline std::vector<std::string> divBDiagnosticNames()
+{
+  return {"divB", "Fpar", "Fperp", "Fpar_over_Fperp"};
+}
+
+// Second-order Lorentz force from cell-centred Cartesian B. Differences are
+// taken in index space and mapped with the block's own coordinates, so the
+// gradient is exact for a linear field. Angular ghosts across block
+// boundaries come from the interpolation the slices use; the radial ends of
+// the domain use one-sided differences.
+template<typename LEVEL_OP>
+void computeDivBForceDiagnostics(
+    MBLevelBoxData<double, c_numDivBDiagnostics, HOST>& a_diag,
+    MBLevelBoxData<double, DIM, HOST>& a_B,
+    MBLevelBoxData<double, 1, HOST>& a_divB,
+    MBLevelBoxData<double, 1, HOST>& a_radius,
+    LEVEL_OP& a_op,
+    MBInterpOp& a_interp)
+{
+  const auto& layout = a_B.layout();
+  const Point angularGhost = Point(0, 3, 3);
+  MBLevelBoxData<double, DIM, HOST> source(layout, angularGhost + Point(0, 2, 2));
+  MBLevelBoxData<double, DIM, HOST> angular(layout, angularGhost);
+  MBLevelBoxData<double, DIM, HOST> radial(layout, Point::Basis(0, 1));
+  source.setVal(0.0);
+  angular.setVal(0.0);
+  radial.setVal(0.0);
+  a_B.copyTo(source);
+  a_B.copyTo(angular);
+  a_B.copyTo(radial);
+  source.exchange();
+  source.copyTo(angular);
+  a_interp.apply(angular, source);
+  angular.exchange0();
+  radial.exchange0();
+
+  for (auto dit : layout)
+  {
+    const unsigned int block = layout.block(dit);
+    const Box valid = layout[dit];
+    const Box domain = layout.getBlock(block).domain().box();
+    const auto dx = a_op[dit].dx();
+    auto X = forall_p<double, DIM, HOST>(f_cubedSphereMap3,
+        valid.grow(1), a_radius[dit], dx, 0.5, 0.5, block);
+    auto& BAngular = angular[dit];
+    auto& BRadial = radial[dit];
+    auto& divB = a_divB[dit];
+    auto& out = a_diag[dit];
+    for (auto pt : valid)
+    {
+      // dB[c][d] = dB_c/dxi_d, dX[c][d] = dx_c/dxi_d (common index factor).
+      double dB[DIM][DIM], dX[DIM][DIM];
+      for (int d = 0; d < DIM; ++d)
+      {
+        auto& B = (d == 0) ? BRadial : BAngular;
+        Point lo = pt - Point::Basis(d);
+        Point hi = pt + Point::Basis(d);
+        if (d == 0 && pt[0] == domain.low()[0]) lo = pt;
+        if (d == 0 && pt[0] == domain.high()[0]) hi = pt;
+        for (int c = 0; c < DIM; ++c)
+        {
+          dB[c][d] = B(hi, c) - B(lo, c);
+          dX[c][d] = X(hi, c) - X(lo, c);
+        }
+      }
+      const double det =
+          dX[0][0]*(dX[1][1]*dX[2][2] - dX[1][2]*dX[2][1])
+        - dX[0][1]*(dX[1][0]*dX[2][2] - dX[1][2]*dX[2][0])
+        + dX[0][2]*(dX[1][0]*dX[2][1] - dX[1][1]*dX[2][0]);
+      double inv[DIM][DIM];
+      inv[0][0] = (dX[1][1]*dX[2][2] - dX[1][2]*dX[2][1])/det;
+      inv[0][1] = (dX[0][2]*dX[2][1] - dX[0][1]*dX[2][2])/det;
+      inv[0][2] = (dX[0][1]*dX[1][2] - dX[0][2]*dX[1][1])/det;
+      inv[1][0] = (dX[1][2]*dX[2][0] - dX[1][0]*dX[2][2])/det;
+      inv[1][1] = (dX[0][0]*dX[2][2] - dX[0][2]*dX[2][0])/det;
+      inv[1][2] = (dX[0][2]*dX[1][0] - dX[0][0]*dX[1][2])/det;
+      inv[2][0] = (dX[1][0]*dX[2][1] - dX[1][1]*dX[2][0])/det;
+      inv[2][1] = (dX[0][1]*dX[2][0] - dX[0][0]*dX[2][1])/det;
+      inv[2][2] = (dX[0][0]*dX[1][1] - dX[0][1]*dX[1][0])/det;
+      // G[i][k] = dB_i/dx_k
+      double G[DIM][DIM];
+      for (int i = 0; i < DIM; ++i)
+      for (int k = 0; k < DIM; ++k)
+      {
+        G[i][k] = 0.0;
+        for (int j = 0; j < DIM; ++j) G[i][k] += dB[i][j]*inv[j][k];
+      }
+      const double curl[DIM] = {G[2][1] - G[1][2], G[0][2] - G[2][0], G[1][0] - G[0][1]};
+      double b[DIM];
+      for (int c = 0; c < DIM; ++c) b[c] = BAngular(pt, c);
+      const double f[DIM] = {curl[1]*b[2] - curl[2]*b[1],
+                             curl[2]*b[0] - curl[0]*b[2],
+                             curl[0]*b[1] - curl[1]*b[0]};
+      const double bMag = sqrt(b[0]*b[0] + b[1]*b[1] + b[2]*b[2]);
+      const double fPerp = sqrt(f[0]*f[0] + f[1]*f[1] + f[2]*f[2])/(4.0*M_PI);
+      const double fPar = bMag*std::abs(divB(pt, 0))/(4.0*M_PI);
+      out(pt, 0) = divB(pt, 0);
+      out(pt, 1) = fPar;
+      out(pt, 2) = fPerp;
+      out(pt, 3) = fPar/std::max(fPerp, 1.0e-300);
+    }
+  }
+}
+
+// Primitive output followed by the div(B) diagnostics.
+inline void appendDivBDiagnostics(
+    MBLevelBoxData<double, NUMCOMPS + c_numDivBDiagnostics, HOST>& a_out,
+    MBLevelBoxData<double, NUMCOMPS, HOST>& a_W,
+    MBLevelBoxData<double, c_numDivBDiagnostics, HOST>& a_diag)
+{
+  for (auto dit : a_out.layout())
+  {
+    forallInPlace([] PROTO_LAMBDA(
+        Var<double, NUMCOMPS + c_numDivBDiagnostics, HOST>& a_output,
+        const Var<double, NUMCOMPS, HOST>& a_w,
+        const Var<double, c_numDivBDiagnostics, HOST>& a_d)
+      {
+        for (int comp = 0; comp < NUMCOMPS; ++comp) a_output(comp) = a_w(comp);
+        for (int comp = 0; comp < (int) c_numDivBDiagnostics; ++comp)
+          a_output(NUMCOMPS + comp) = a_d(comp);
+      }, a_out[dit], a_W[dit], a_diag[dit]);
+  }
+}
+
+// Fill interpolated angular ghosts and write the requested Tecplot slices.
+template<unsigned int C, typename MAP>
+void writeSliceFiles(
+    MBLevelBoxData<double, C, HOST>& a_W,
+    const std::vector<std::string>& a_names,
+    MBInterpOp& a_interp,
+    const MAP& a_map,
+    double a_physicalTime,
+    double a_time,
+    int a_iter)
+{
+  const auto& layout = a_W.layout();
+  Point ghost  = Point(0, 3, 3);      // base ghost
+  Point offset = Point(0, 2, 2);      // extra padding for interpolation
+  MBLevelBoxData<double, C, HOST> W_in(layout, ghost + offset);
+  MBLevelBoxData<double, C, HOST> W_ghost(layout, ghost);
+  W_in.setVal(0.0);
+  W_ghost.setVal(0.0);
+  a_W.copyTo(W_in);
+  a_W.copyTo(W_ghost);
+  W_in.exchange();
+  W_in.copyTo(W_ghost);
+  a_interp.apply(W_ghost, W_in);
+  W_ghost.exchange0();
+
+  const std::string prefix = ParseInputs::get_data_file_prefix();
+  const std::string step = std::to_string(a_iter);
+  if (ParseInputs::get_slice_X())
+    writeTecplotSlice_plane(a_map, W_ghost, a_names, prefix + ".x." + step + ".dat",
+        a_physicalTime, a_time, a_iter, 0, 0.0);
+  if (ParseInputs::get_slice_Y())
+    writeTecplotSlice_plane(a_map, W_ghost, a_names, prefix + ".y." + step + ".dat",
+        a_physicalTime, a_time, a_iter, 1, 0.0);
+  if (ParseInputs::get_slice_Z())
+    writeTecplotSlice_plane(a_map, W_ghost, a_names, prefix + ".z." + step + ".dat",
+        a_physicalTime, a_time, a_iter, 2, 0.0);
+  if (ParseInputs::get_slice_R())
+    writeTecplotSlice_spherical(a_map, W_ghost, a_names, prefix + ".r." + step + ".dat",
+        a_physicalTime, a_time, a_iter, /*radius=*/1.5e13);
+}
+
 template<typename BOX_OP>
 void Write_W(MBLevelBoxData<double, NUMCOMPS, HOST> &a_JU,
              BOX_OP &eulerOp,
@@ -1177,6 +1350,78 @@ void Write_W(MBLevelBoxData<double, NUMCOMPS, HOST> &a_JU,
   }
 
   const auto outputNames = HelioCubed::outputPrimitiveNames();
+  const bool sliceRequested = write_slice && (ParseInputs::get_slice_X()
+      || ParseInputs::get_slice_Y() || ParseInputs::get_slice_Z()
+      || ParseInputs::get_slice_R());
+  const bool divBOutput = ParseInputs::get_output_divB() == 1
+      && (write_data || sliceRequested);
+
+  // Slice sampling needs three angular layers even when the evolution
+  // operator uses only two. Give it matching interpolation and geometry.
+  MBInterpOp* sliceInterp = &a_iop;
+  const typename OP::MapT* sliceMap = &map;
+  if (ParseInputs::get_spatial_order() == 2 && (sliceRequested || divBOutput))
+  {
+    struct SliceInterpolation
+    {
+      MBDisjointBoxLayout layout;
+      MBInterpOp op;
+      typename OP::MapT map;
+      SliceInterpolation(const MBDisjointBoxLayout& a_layout, Point a_ghost)
+        : layout(a_layout), op(CubedSphereShell::MHDInterpOp<HOST>(a_layout,a_ghost,4)),
+          map(CubedSphereShell::Map(a_layout,Point::Ones(3))) {}
+    };
+    static std::unique_ptr<SliceInterpolation> interpolation;
+    if (!interpolation || &interpolation->layout.partition() != &layout.partition())
+      interpolation = std::make_unique<SliceInterpolation>(layout,Point(0,5,5));
+    sliceInterp = &interpolation->op;
+    sliceMap = &interpolation->map;
+  }
+
+  // The div(B) diagnostics need the physical field, so form them from the
+  // spherical output before any Cartesian rotation of the presentation.
+  MBLevelBoxData<double, c_numDivBDiagnostics, HOST> divBDiagnostics;
+  if (divBOutput)
+  {
+    divBDiagnostics.define(layout, Point::Zeros());
+    MBLevelBoxData<double, 1, HOST> divB(layout, Point::Zeros());
+    MBLevelBoxData<double, DIM, HOST> BCart(layout, Point::Zeros());
+    for (auto dit : layout)
+    {
+      eulerOp[dit].computeDivB(divB[dit],USphEvolution[dit]);
+      const auto block = layout.block(dit);
+      const auto dx = eulerOp[dit].dx();
+      auto position = forall_p<double,DIM,HOST>(f_cubedSphereMap3,
+          layout[dit],radiusLev[dit],dx,0.5,0.5,block);
+      forallInPlace([] PROTO_LAMBDA(
+          Var<double,DIM,HOST>& a_B,
+          const Var<double,NUMCOMPS,HOST>& a_W,
+          const Var<double,DIM,HOST>& a_X,
+          const Var<double,1,HOST>& a_r,
+          int a_scaled)
+        {
+          double br = a_W(iBX), bt = a_W(iBY), bp = a_W(iBZ);
+          if (a_scaled == 1)
+          {
+            const double rOverAU = a_r(0)/c_AU;
+            br /= rOverAU*rOverAU*1.0e6;
+            bt /= rOverAU*1.0e6;
+            bp /= rOverAU*1.0e6;
+          }
+          const double radius = sqrt(a_X(0)*a_X(0) + a_X(1)*a_X(1) + a_X(2)*a_X(2));
+          const double nx = a_X(0)/radius, ny = a_X(1)/radius, nz = a_X(2)/radius;
+          const double phi = atan2(ny,nx), cp = cos(phi), sp = sin(phi);
+          const double st = sqrt(nx*nx + ny*ny);
+          a_B(0) = nx*br + nz*cp*bt - sp*bp;
+          a_B(1) = ny*br + nz*sp*bt + cp*bp;
+          a_B(2) = nz*br - st*bt;
+        },BCart[dit],W_sph_out[dit],position,radiusLev[dit],scale_data_with_r);
+    }
+    computeDivBForceDiagnostics(divBDiagnostics,BCart,divB,radiusLev,eulerOp,*sliceInterp);
+  }
+  auto divBNames = outputNames;
+  for (const auto& name : divBDiagnosticNames()) divBNames.push_back(name);
+
   if (ParseInputs::get_output_coordinates() == 1)
   {
     // The established writer has already formed and scaled spherical fields.
@@ -1199,36 +1444,15 @@ void Write_W(MBLevelBoxData<double, NUMCOMPS, HOST> &a_JU,
     }
   }
 
-  if (write_data && ParseInputs::get_output_divB() == 1){
-    MBLevelBoxData<double, 1, HOST> divB(layout, Point::Zeros());
-    for (auto dit : layout)
-    {
-      eulerOp[dit].computeDivB(divB[dit],USphEvolution[dit]);
-    }
-
-    // Keep div(B) in physical cgs units (G/cm); scale_data_with_r only
-    // changes the presentation units of the primitive MHD fields.
-    MBLevelBoxData<double, NUMCOMPS+1, HOST> W_sph_divB_out(
+  if (write_data && divBOutput)
+  {
+    // div(B), Fpar, Fperp and Fpar/Fperp stay in physical cgs units;
+    // scale_data_with_r changes only the primitive MHD fields.
+    MBLevelBoxData<double, NUMCOMPS + c_numDivBDiagnostics, HOST> W_divB_out(
         layout,Point::Zeros());
-    for (auto dit : layout)
-    {
-      forallInPlace([ ] PROTO_LAMBDA
-          (Var<double,NUMCOMPS+1,HOST>& a_output,
-           const Var<double,NUMCOMPS,HOST>& a_W,
-           const Var<double,1,HOST>& a_divB)
-          {
-            for (int comp = 0; comp < NUMCOMPS; comp++)
-            {
-              a_output(comp) = a_W(comp);
-            }
-            a_output(NUMCOMPS) = a_divB(0);
-          },W_sph_divB_out[dit],W_sph_out[dit],divB[dit]);
-    }
-
+    appendDivBDiagnostics(W_divB_out,W_sph_out,divBDiagnostics);
     std::string output_file = ParseInputs::get_data_file_prefix() + "." + std::to_string(iter);
-    auto names = outputNames;
-    names.push_back("divB");
-    h5.writeMBLevel(names,map,W_sph_divB_out,output_file);
+    h5.writeMBLevel(divBNames,map,W_divB_out,output_file);
     pout(0) << "Data file with divB written at iteration " << iter << endl;
   }
   else if (write_data){
@@ -1239,67 +1463,20 @@ void Write_W(MBLevelBoxData<double, NUMCOMPS, HOST> &a_JU,
     // h5.writeMBLevel({"density", "VxPerp", "VyPerp", "VzPerp", "P", "BxPerp", "ByPerp", "BzPerp","Vr","Br"}, map, Wout, "W_" + to_string(iter));
   }
 
-  if (write_slice && (ParseInputs::get_slice_X() || ParseInputs::get_slice_Y()
-      || ParseInputs::get_slice_Z() || ParseInputs::get_slice_R())){
+  if (sliceRequested){
     double physical_time = getPhysTime(time);
-
-
-    Point ghost  = Point(0, 3, 3);      // base ghost
-    Point offset = Point(0, 2, 2);      // extra padding for interpolation
-    MBLevelBoxData<double, NUMCOMPS, HOST> W_sph_in(layout, ghost + offset);
-    MBLevelBoxData<double, NUMCOMPS, HOST> W_sph_out_ghost(layout, ghost);
-
-    // Slice sampling needs three angular layers even when the evolution
-    // operator uses only two. Give it matching interpolation and geometry.
-    MBInterpOp* sliceInterp = &a_iop;
-    const typename OP::MapT* sliceMap = &map;
-    if (ParseInputs::get_spatial_order() == 2)
+    if (divBOutput)
     {
-      struct SliceInterpolation
-      {
-        MBDisjointBoxLayout layout;
-        MBInterpOp op;
-        typename OP::MapT map;
-        SliceInterpolation(const MBDisjointBoxLayout& a_layout, Point a_ghost)
-          : layout(a_layout), op(CubedSphereShell::MHDInterpOp<HOST>(a_layout,a_ghost,4)),
-            map(CubedSphereShell::Map(a_layout,Point::Ones(3))) {}
-      };
-      static std::unique_ptr<SliceInterpolation> interpolation;
-      if (!interpolation || &interpolation->layout.partition() != &layout.partition())
-        interpolation = std::make_unique<SliceInterpolation>(layout,ghost+offset);
-      sliceInterp = &interpolation->op;
-      sliceMap = &interpolation->map;
+      MBLevelBoxData<double, NUMCOMPS + c_numDivBDiagnostics, HOST> W_slice(
+          layout,Point::Zeros());
+      appendDivBDiagnostics(W_slice,W_sph_out,divBDiagnostics);
+      writeSliceFiles(W_slice,divBNames,*sliceInterp,*sliceMap,physical_time,time,iter);
     }
-
-    W_sph_in.setVal(0.0);
-    W_sph_out_ghost.setVal(0.0);
-
-    W_sph_out.copyTo(W_sph_in);
-    W_sph_out.copyTo(W_sph_out_ghost);
-
-    W_sph_in.exchange();
-    W_sph_in.copyTo(W_sph_out_ghost);
-    sliceInterp->apply(W_sph_out_ghost, W_sph_in);
-    W_sph_out_ghost.exchange0();
-
-
-    if (ParseInputs::get_slice_X()){
-      std::string tecplot_slice_file_x = ParseInputs::get_data_file_prefix() + ".x." + std::to_string(iter) + ".dat";
-      writeTecplotSlice_plane(*sliceMap, W_sph_out_ghost, outputNames, tecplot_slice_file_x, physical_time,time,iter, 0, 0.0);
+    else
+    {
+      writeSliceFiles(W_sph_out,outputNames,*sliceInterp,*sliceMap,physical_time,time,iter);
     }
-    if (ParseInputs::get_slice_Y()){
-      std::string tecplot_slice_file_y = ParseInputs::get_data_file_prefix() + ".y." + std::to_string(iter) + ".dat";
-      writeTecplotSlice_plane(*sliceMap, W_sph_out_ghost, outputNames, tecplot_slice_file_y, physical_time,time,iter, 1, 0.0);
-    }
-    if (ParseInputs::get_slice_Z()){
-      std::string tecplot_slice_file_z = ParseInputs::get_data_file_prefix() + ".z." + std::to_string(iter) + ".dat";
-      writeTecplotSlice_plane(*sliceMap, W_sph_out_ghost, outputNames, tecplot_slice_file_z, physical_time,time,iter, 2, 0.0);
-    }
-    if (ParseInputs::get_slice_R()){
-      std::string tecplot_spherical_slice_file = ParseInputs::get_data_file_prefix() + ".r." + std::to_string(iter) + ".dat";
-      writeTecplotSlice_spherical(*sliceMap, W_sph_out_ghost, outputNames, tecplot_spherical_slice_file, physical_time, time, iter, /*radius=*/1.5e13);
-    }
-    pout(0) << "Tecplot slice files written at iteration " << iter << endl;                                     
+    pout(0) << "Tecplot slice files written at iteration " << iter << endl;
   }
   
 }
