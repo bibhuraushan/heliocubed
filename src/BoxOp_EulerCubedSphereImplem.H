@@ -150,6 +150,9 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::operator()
   BoxData<T,DIM,MEM,DIM> A_matrix0(bx);
 
   const bool powellEnabled = ParseInputs::uses_powell_source();
+  // powell_form 1: the symmetry-preserving source of DivBPowellSymmetric.
+  // It builds its own divergence, so -J div(B) below serves GLM alone.
+  const bool powellSymmetric = ParseInputs::uses_symmetric_powell_source();
   // GLM cleaning: StageLevel binds this patch's stage psi. The cached
   // exact-background evaluation of the magnetized tests carries no psi.
   const bool glmEnabled = m_glmPsi != nullptr && !evaluatingBackground;
@@ -211,7 +214,7 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::operator()
       spreadSlice(A_matrix);
       if (dir == 0) A_matrix.copyTo(A_matrix0);
 
-      if (powellEnabled || glmEnabled)
+      if ((powellEnabled && !powellSymmetric) || glmEnabled)
       {
         const Box powellMetricBox = minusJDivB.box().extrude(dir).grow(
             2*(Point::Ones()-Point::Basis(dir)));
@@ -405,7 +408,8 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::operator()
   if (powellEnabled)
   {
     if (magneticTest) W += testBackgroundW;
-    DivBPowell2(a_Rhs, minusJDivB, W, A_matrix0);
+    if (powellSymmetric) DivBPowellSymmetric(a_Rhs, a_USph, W, adjDr, A_matrix0);
+    else DivBPowell2(a_Rhs, minusJDivB, W, A_matrix0);
   }
 
   if (subtractBackground)

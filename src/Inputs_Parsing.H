@@ -123,6 +123,9 @@ private:
     double gamma = 1.66667; // Ratio of specific heats
     int temporal_order = 4; // Temporal order of accuracy
     int divergence_cleaning = 1; // 0: none, 1: Powell 8-wave source, 2: Dedner mixed GLM, 3: GLM plus the Powell source, 4: Poisson projection, 5: projection plus the Powell source
+    int powell_form = 1; // Powell source of the fourth-order standard operator: 0 previous form (det(A) inside the divergence, face products, pointwise basis in the coefficient), 1 symmetry-preserving form of the paper (det(A) divided out of the divergence, stored <det A>, <det(A) A> in the coefficient)
+    double test_monopole_B0 = 0.0; // Radial pulse test (init_condition_type 2) only: add B_r = test_monopole_B0*(inner_radius/r)^test_monopole_power in G, also in the radial ghost cells
+    double test_monopole_power = 2.0; // 2 gives the divergence-free monopole; other values give div(B) != 0
     double glm_ch = -1.0; // GLM cleaning speed in cm/s; <= 0 sets it every step from the CFL limit
     double glm_ch_factor = 1.0; // Adaptive c_h as a fraction (0,1] of the largest speed the timestep allows
     double glm_alpha = 0.1; // GLM damping: psi is multiplied by exp(-glm_alpha*c_h*dt/dx_local) each step
@@ -292,6 +295,13 @@ public:
     static const HelioCubed::AMRRefinementRegions& get_amr_refine_bounds() {return getInstance().amr_refine_bounds;}
     static int get_temporal_order() {return getInstance().temporal_order;}
     static int get_divergence_cleaning() {return getInstance().divergence_cleaning;}
+    static int get_powell_form() {return getInstance().powell_form;}
+    static double get_test_monopole_B0() {return getInstance().test_monopole_B0;}
+    static double get_test_monopole_power() {return getInstance().test_monopole_power;}
+    // The symmetry-preserving Powell source exists for the fourth-order standard operator only.
+    static bool uses_symmetric_powell_source()
+    {return uses_powell_source() && get_spatial_order() == 4 && get_spatial_operator() == 1
+        && getInstance().powell_form == 1;}
     static bool uses_powell_source()
     {const int d = getInstance().divergence_cleaning; return d == 1 || d == 3 || d == 5;}
     static bool uses_glm()
@@ -415,6 +425,9 @@ public:
         args.add("gamma", gamma);
         args.add("temporal_order", temporal_order);
         args.add("divergence_cleaning", divergence_cleaning);
+        args.add("powell_form", powell_form);
+        args.add("test_monopole_B0", test_monopole_B0);
+        args.add("test_monopole_power", test_monopole_power);
         args.add("glm_ch", glm_ch);
         args.add("glm_ch_factor", glm_ch_factor);
         args.add("glm_alpha", glm_alpha);
@@ -616,6 +629,16 @@ public:
         if (divergence_cleaning < 0 || divergence_cleaning > 5) {
             throw std::invalid_argument("divergence_cleaning must be 0 (none), 1 (Powell), 2 (GLM), 3 (GLM plus Powell), "
                 "4 (Poisson projection) or 5 (projection plus Powell).");
+        }
+        if (powell_form != 0 && powell_form != 1) {
+            throw std::invalid_argument("powell_form must be 0 (previous form) or 1 (symmetry-preserving form).");
+        }
+        if (!std::isfinite(test_monopole_B0) || !std::isfinite(test_monopole_power)) {
+            throw std::invalid_argument("test_monopole_B0 and test_monopole_power must be finite.");
+        }
+        if (test_monopole_B0 != 0.0 && (init_condition_type != 2 || spatial_order != 4 || amr_max_level != 0)) {
+            throw std::invalid_argument("test_monopole_B0 is defined only for the radial pulse (init_condition_type 2) "
+                "at spatial_order 4 without AMR.");
         }
         if (divergence_cleaning == 4 || divergence_cleaning == 5) {
             if (amr_max_level != 0)
@@ -1131,6 +1154,12 @@ public:
         }
         pout(0) << "temporal_order: " << temporal_order << endl;
         pout(0) << "divergence_cleaning: " << divergence_cleaning << endl;
+        if (uses_powell_source() && spatial_order == 4 && spatial_operator == 1)
+            pout(0) << "powell_form: " << powell_form
+                    << (powell_form == 1 ? " (symmetry-preserving form)" : " (previous form)") << endl;
+        if (test_monopole_B0 != 0.0)
+            pout(0) << "test_monopole_B0: " << test_monopole_B0 << " G at inner_radius, B_r ~ r^-"
+                    << test_monopole_power << endl;
         if (divergence_cleaning == 4 || divergence_cleaning == 5) {
             pout(0) << "Poisson cleaning: every " << poisson_cadence << " step(s), rms div(B) reduced to "
                     << poisson_tolerance << " of its value, at most " << poisson_max_iterations << " iterations, "

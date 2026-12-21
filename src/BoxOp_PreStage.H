@@ -101,6 +101,7 @@ PreStagePatch(BoxData<T,NUMCOMPS,MEM>& a_USphStage,
           bdryBoxHigh,
           a_USphStage,
           m_gamma);
+      if (init_condition_type == 2) addTestMonopoleB(a_USphStage,radius,bdryBoxHigh);
     } 
     if (init_condition_type == 0 || init_condition_type == 1)
       {
@@ -211,6 +212,7 @@ PreStagePatch(BoxData<T,NUMCOMPS,MEM>& a_USphStage,
           bdryBoxLow,
           a_USphStage,
           m_gamma);
+      if (init_condition_type == 2) addTestMonopoleB(a_USphStage,radius,bdryBoxLow);
     }
     if (init_condition_type == 1){
       T strength = ParseInputs::get_strength();

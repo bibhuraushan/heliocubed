@@ -100,6 +100,19 @@ initialize(State& a_W,
   if (init_condition_type == 2 || init_condition_type == 3)
   {
     forallInPlace_p(f_smoothSphericalWaveInit, a_W, a_gamma, a_nradius);
+    T monopoleB0 = ParseInputs::get_test_monopole_B0();
+    T monopoleR0 = innerRadius;
+    T monopolePower = ParseInputs::get_test_monopole_power();
+    if (init_condition_type == 2 && monopoleB0 != 0.0)
+    {
+      // B_r = B0 (r0/r)^power at the cell-centre radius: the same value at every
+      // angle, so primToCons gives exactly <detA A> e_r times a radial function.
+      forallInPlace([] PROTO_LAMBDA(
+          Var<T,NUMCOMPS,MEM>& a_w, const Var<T,1,MEM>& a_r, T a_B0, T a_r0, T a_power)
+        {
+          a_w(iBX) = a_B0*pow(a_r0/a_r(0),a_power);
+        },a_W,a_radius,monopoleB0,monopoleR0,monopolePower);
+    }
     if (isConstantMagneticFieldTest(init_condition_type))
     {
       forallInPlace_p(

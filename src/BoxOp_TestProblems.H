@@ -351,6 +351,33 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::testProblemDeltaMagneticEnergy(
     },a_deltaMe,A,a_WDelta,Bx0);
 }
 
+// Radial pulse test with a monopole field (test_monopole_B0, init_condition_type 2):
+// B_r = B0 (r0/r)^power at the cell-centre radius, magnetic energy added to the energy.
+// Used in the radial ghost cells, where <U^sph> is set from point values.
+template<typename T, typename MAP, MemType MEM>
+inline void BoxOp_EulerCubedSphere<T,MAP,MEM>::addTestMonopoleB(
+    BoxData<T,NUMCOMPS,MEM>& a_USph,
+    const BoxData<T,1,MEM>& a_radius,
+    const Box& a_box) const
+{
+  const T B0 = ParseInputs::get_test_monopole_B0();
+  if (B0 == T(0) || a_box.empty()) return;
+  const T r0 = ParseInputs::get_inner_radius();
+  const T power = ParseInputs::get_test_monopole_power();
+  forallInPlace([] PROTO_LAMBDA(
+      Var<T,NUMCOMPS,MEM>& a_U,
+      const Var<T,1,MEM>& a_r,
+      T a_B0, T a_r0, T a_power)
+    {
+      const T Br = a_B0*pow(a_r0/a_r(0),a_power);
+      a_U(iE) += Br*Br/(T(8)*T(M_PI)) - (a_U(iBX)*a_U(iBX) + a_U(iBY)*a_U(iBY)
+          + a_U(iBZ)*a_U(iBZ))/(T(8)*T(M_PI));
+      a_U(iBX) = Br;
+      a_U(iBY) = 0;
+      a_U(iBZ) = 0;
+    },a_box,a_USph,a_radius,B0,r0,power);
+}
+
 template <typename T, MemType MEM>
 PROTO_KERNEL_START
 void f_testProblemHydroBoundary_F(

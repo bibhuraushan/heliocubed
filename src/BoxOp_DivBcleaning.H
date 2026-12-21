@@ -167,6 +167,307 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::DivBPowell2(
   }
 }
 
+template<typename T, typename MAP, MemType MEM>
+inline void
+BoxOp_EulerCubedSphere<T,MAP,MEM>::radialSquareAverage(
+    BoxData<T,1,MEM>& a_r2,
+    const Box& a_box) const
+{
+  // Same radial map as radialMetrics: r = r0 + R expm1(C eta), R = (r1-r0)/expm1(C),
+  // or r = r0 + (r1-r0) eta for C = 0. With a = r0 - R and q = R exp(C eta),
+  // <r^2> = a^2 + 2a<q> + <q^2>, both averages of exponentials being exact.
+  const int rDir = CUBED_SPHERE_SHELL_RADIAL_COORD;
+  const T r0 = ParseInputs::get_inner_radius();
+  const T r1 = ParseInputs::get_outer_radius();
+  const T stretch = ParseInputs::get_radial_stretch();
+  const T dxi0 = this->dx()[rDir];
+  a_r2.define(a_box);
+  forallInPlace_p([] PROTO_LAMBDA(
+      Point a_pt,
+      Var<T,1,MEM>& a_out,
+      T a_r0, T a_r1, T a_C, T a_dxi0, int a_rdir)
+    {
+      const T etaLow = a_pt[a_rdir]*a_dxi0;
+      if (a_C == T(0))
+      {
+        const T rLow = a_r0 + (a_r1 - a_r0)*etaLow;
+        const T rHigh = a_r0 + (a_r1 - a_r0)*(a_pt[a_rdir] + T(1))*a_dxi0;
+        a_out(0) = (rLow*rLow + rLow*rHigh + rHigh*rHigh)/T(3);
+        return;
+      }
+      const T R = (a_r1 - a_r0)/std::expm1(a_C);
+      const T qLow = R*std::exp(a_C*etaLow);
+      // q(high) - q(low) without cancellation.
+      const T dq = qLow*std::expm1(a_C*a_dxi0);
+      const T a = a_r0 - R;
+      const T qMean = dq/(a_C*a_dxi0);
+      const T q2Mean = dq*(T(2)*qLow + dq)/(T(2)*a_C*a_dxi0);
+      a_out(0) = a*a + T(2)*a*qMean + q2Mean;
+    },a_r2,r0,r1,stretch,dxi0,rDir);
+}
+
+template<typename T, typename MAP, MemType MEM>
+inline void
+BoxOp_EulerCubedSphere<T,MAP,MEM>::DivBPowellSymmetric(
+    State& a_Rhs,
+    const State& a_USph,
+    const State& a_W,
+    const BoxData<T,DIM,MEM>& a_adjDr,
+    const BoxData<T,DIM,MEM,DIM>& a_A_matrix0) const
+{
+  PR_TIME("BoxOp_EulerCubedSphere::DivBPowellSymmetric()");
+  static_assert(DIM == 3, "The Powell source is written for the cubed-sphere shell");
+  const int rDir = CUBED_SPHERE_SHELL_RADIAL_COORD;
+  const int block = this->block();
+  const T dxiPerp = this->dx()[1];
+  const T inv4pi = T(1)/(T(4)*T(M_PI));
+
+  // Ghost layers, counted from the output box:
+  //   1  final product P(S, <A_cal G^sph>)
+  //   +1 quotient Q(<detA>, .) of the angular divergence (angular directions)
+  //   +2 face averages Av^{d,4} (direction d only)
+  //   +1 cell product <adj(D_r)^dd detA><B^d>
+  // = 5 cell layers of <U^sph> in direction d, 3 in the others.
+  // The coefficient uses <W> on 4 layers (deconvolution, point values, product).
+  const Box valid = a_Rhs.box();
+  const Box sourceBox = valid.grow(1);
+  const Box coefficientBox = valid.grow(2);
+  const Box pointBox = valid.grow(3);
+  Point angular = Point::Ones() - Point::Basis(rDir);
+  const Box angularBox = sourceBox.grow(angular);
+  Box stateNeeded = angularBox.grow(Point::Basis(rDir));
+  for (int d = 0; d < DIM; ++d)
+    stateNeeded = stateNeeded + angularBox.grow(Point::Basis(d,2)).grow(1);
+  if (!a_USph.box().containsBox(stateNeeded))
+    throw std::runtime_error("Symmetric Powell source: <U^sph> lacks the five ghost layers of its stencil");
+  if (!a_W.box().containsBox(pointBox.grow(1)) || !a_A_matrix0.box().containsBox(pointBox))
+    throw std::runtime_error("Symmetric Powell source: <W> or the point basis lacks four ghost layers");
+  if (!a_adjDr.box().containsBox(stateNeeded))
+    throw std::runtime_error("Symmetric Powell source: radial metrics do not cover the stencil");
+
+  // Total magnetic field <B^sph>. Magnetized tests store delta-B; add the
+  // fourth-order average of the background, as the coefficient's <W> does.
+  BoxData<T,DIM,MEM> B;
+  if (isConstantMagneticFieldTest(ParseInputs::get_init_condition_type()))
+    BertaPowellMagneticAverages(B,a_USph,block);
+  else
+  {
+    B.define(a_USph.box());
+    forallInPlace([] PROTO_LAMBDA(Var<T,DIM,MEM>& a_b, const Var<T,NUMCOMPS,MEM>& a_u)
+      { for (int d = 0; d < DIM; ++d) a_b(d) = a_u(iBX+d); },B,a_USph);
+  }
+
+  // The stored metric averages of the state conversion (consToSemiSphNGEuler,
+  // semiSphToSph): cell-centred <detA> and <detA A>, constant in radius.
+  BoxData<T,1,MEM> detA = CubedSphereShell::detA<T,MEM>(stateNeeded,dxiPerp,0);
+
+  Stencil<T> delta[DIM];
+  for (int d = 0; d < DIM; ++d)
+    delta[d] = T(0.5)*Shift::Basis(d,1) - T(0.5)*Shift::Basis(d,-1);
+
+  // ---------------------------------------------------------------------------
+  // S = <(1/detA) div_xi(adj(D_r) detA B^sph)>.
+  // ---------------------------------------------------------------------------
+  BoxData<T,1,MEM> S(sourceBox,T(0));
+  {
+    // Radial term: detA does not depend on the radius and divides out exactly,
+    // S_r = D^r Av^{r,4} <r^2 B^r>, with <r^2 B^r> by the radial product rule.
+    const Box cells = sourceBox.grow(Point::Basis(rDir,2));
+    const Box productInput = cells.grow(Point::Basis(rDir));
+    BoxData<T,1,MEM> r2;
+    radialSquareAverage(r2,productInput);
+    BoxData<T,1,MEM> Br = slice(B,rDir);
+    BoxData<T,1,MEM> dr2 = delta[rDir](r2,cells);
+    BoxData<T,1,MEM> dBr = delta[rDir](Br,cells);
+    BoxData<T,1,MEM> product(cells);
+    forallInPlace([] PROTO_LAMBDA(Var<T,1,MEM>& a_p,
+        const Var<T,1,MEM>& a_r2, const Var<T,1,MEM>& a_b,
+        const Var<T,1,MEM>& a_dr2, const Var<T,1,MEM>& a_db)
+      { a_p(0) = a_r2(0)*a_b(0) + a_dr2(0)*a_db(0)/T(12); },
+      product,r2,Br,dr2,dBr);
+    BoxData<T,1,MEM> face = Stencil<T>::CellToFace(rDir)(product,
+        sourceBox.extrude(Point::Basis(rDir)));
+    BoxData<T,1,MEM> divergence = Stencil<T>::FluxDivergence(rDir)(face,sourceBox,
+        T(1)/this->dx()[rDir]);
+    S += divergence;
+  }
+  {
+    // Angular terms: N = sum_d D^d Av^{d,4} <adj(D_r)^dd detA B^d>, then S += Q(<detA>, N).
+    // adj(D_r)^dd = r r' depends on the radius only and detA on the angles only,
+    // so <adj(D_r)^dd detA> = <r r'><detA> exactly.
+    BoxData<T,1,MEM> N(angularBox,T(0));
+    for (int d = 0; d < DIM; ++d)
+    {
+      if (d == rDir) continue;
+      const Box cells = angularBox.grow(Point::Basis(d,2));
+      const Box productInput = cells.grow(1);
+      BoxData<T,1,MEM> coefficient(productInput);
+      BoxData<T,1,MEM> adjDrDir = slice(a_adjDr,d);
+      forallInPlace([] PROTO_LAMBDA(Var<T,1,MEM>& a_c,
+          const Var<T,1,MEM>& a_radial, const Var<T,1,MEM>& a_det)
+        { a_c(0) = a_radial(0)*a_det(0); },coefficient,adjDrDir,detA);
+      BoxData<T,1,MEM> Bd = slice(B,d);
+      BoxData<T,1,MEM> product(cells);
+      forallInPlace([] PROTO_LAMBDA(Var<T,1,MEM>& a_p,
+          const Var<T,1,MEM>& a_c, const Var<T,1,MEM>& a_b)
+        { a_p(0) = a_c(0)*a_b(0); },product,coefficient,Bd);
+      for (int e = 0; e < DIM; ++e)
+      {
+        BoxData<T,1,MEM> dc = delta[e](coefficient,cells);
+        BoxData<T,1,MEM> db = delta[e](Bd,cells);
+        product.incrementProduct(dc,db,T(1)/T(12));
+      }
+      BoxData<T,1,MEM> face = Stencil<T>::CellToFace(d)(product,
+          angularBox.extrude(Point::Basis(d)));
+      BoxData<T,1,MEM> divergence = Stencil<T>::FluxDivergence(d)(face,angularBox,
+          T(1)/this->dx()[d]);
+      N += divergence;
+    }
+    // <N/detA> = (<N> - (1/12) sum_d delta_d(N/detA) delta_d<detA>)/<detA>,
+    // the quotient of cellQuotientValAndInv. <detA> is constant in radius,
+    // so only the angular directions contribute.
+    BoxData<T,1,MEM> quotientBar(angularBox);
+    forallInPlace([] PROTO_LAMBDA(Var<T,1,MEM>& a_q,
+        const Var<T,1,MEM>& a_n, const Var<T,1,MEM>& a_det)
+      { a_q(0) = a_n(0)/a_det(0); },quotientBar,N,detA);
+    BoxData<T,1,MEM> correction(sourceBox,T(0));
+    for (int e = 0; e < DIM; ++e)
+    {
+      if (e == rDir) continue;
+      BoxData<T,1,MEM> dq = delta[e](quotientBar,sourceBox);
+      BoxData<T,1,MEM> ddet = delta[e](detA,sourceBox);
+      correction.incrementProduct(dq,ddet);
+    }
+    forallInPlace([] PROTO_LAMBDA(Var<T,1,MEM>& a_s,
+        const Var<T,1,MEM>& a_n, const Var<T,1,MEM>& a_corr,
+        const Var<T,1,MEM>& a_det)
+      { a_s(0) += (a_n(0) - a_corr(0)/T(12))/a_det(0); },S,N,correction,detA);
+  }
+
+  // ---------------------------------------------------------------------------
+  // <G^sph> = (0, <B^sph>/4pi, <A u^sph . A B^sph>/4pi, <u^sph>) on two layers.
+  // ---------------------------------------------------------------------------
+  State G(coefficientBox);
+  {
+    // Only the scalar u.B uses the pointwise basis. For u, B along the radial
+    // unit vector it equals u_r B_r at every angle.
+    State WPoint = (1.0*Shift(Point::Zeros())
+        - (1.0/24.0)*Stencil<T>::Laplacian())(a_W,pointBox);
+    BoxData<T,1,MEM> uBPoint = forallOverwrite<T,1,MEM>([] PROTO_LAMBDA(
+        Var<T,1,MEM>& a_out,
+        const Var<T,NUMCOMPS,MEM>& a_w,
+        const Var<T,DIM,MEM,DIM>& a_A,
+        T a_scale)
+      {
+        a_out(0) = 0;
+        for (int i = 0; i < DIM; ++i)
+        {
+          T velocity = 0, magnetic = 0;
+          for (int j = 0; j < DIM; ++j)
+          {
+            velocity += a_A(i,j)*a_w(iVX+j);
+            magnetic += a_A(i,j)*a_w(iBX+j);
+          }
+          a_out(0) += velocity*magnetic;
+        }
+        a_out(0) *= a_scale;
+      },pointBox,WPoint,a_A_matrix0,inv4pi);
+    BoxData<T,1,MEM> uBAvg = (1.0*Shift(Point::Zeros())
+        + (1.0/24.0)*Stencil<T>::Laplacian())(uBPoint,coefficientBox);
+    forallInPlace([] PROTO_LAMBDA(
+        Var<T,NUMCOMPS,MEM>& a_g,
+        const Var<T,DIM,MEM>& a_b,
+        const Var<T,NUMCOMPS,MEM>& a_w,
+        const Var<T,1,MEM>& a_uB,
+        T a_scale)
+      {
+        a_g(iRHO) = 0;
+        a_g(iE) = a_uB(0);
+        for (int d = 0; d < DIM; ++d)
+        {
+          a_g(iMOMX+d) = a_b(d)*a_scale;
+          a_g(iBX+d) = a_w(iVX+d);
+        }
+      },G,B,a_W,uBAvg,inv4pi);
+  }
+
+  // ---------------------------------------------------------------------------
+  // C = <A_cal G^sph> = P(<A_cal>, <G^sph>) on one layer. <A_cal> is constant
+  // in radius, so only the angular differences contribute.
+  // ---------------------------------------------------------------------------
+  BoxData<T,DIM,MEM,DIM> detA_A =
+      CubedSphereShell::detA_A<T,MEM>(coefficientBox,dxiPerp,block,0);
+  State C(sourceBox);
+  forallInPlace([] PROTO_LAMBDA(
+      Var<T,NUMCOMPS,MEM>& a_c,
+      const Var<T,NUMCOMPS,MEM>& a_g,
+      const Var<T,DIM,MEM,DIM>& a_M,
+      const Var<T,1,MEM>& a_det)
+    {
+      a_c(iRHO) = 0;
+      a_c(iE) = a_det(0)*a_g(iE);
+      for (int i = 0; i < DIM; ++i)
+      {
+        a_c(iMOMX+i) = 0;
+        a_c(iBX+i) = 0;
+        for (int j = 0; j < DIM; ++j)
+        {
+          a_c(iMOMX+i) += a_M(i,j)*a_g(iMOMX+j);
+          a_c(iBX+i) += a_M(i,j)*a_g(iBX+j);
+        }
+      }
+    },C,G,detA_A,detA);
+  for (int e = 0; e < DIM; ++e)
+  {
+    if (e == rDir) continue;
+    State dG = delta[e](G,sourceBox);
+    BoxData<T,DIM,MEM,DIM> dM = delta[e](detA_A,sourceBox);
+    BoxData<T,1,MEM> ddet = delta[e](detA,sourceBox);
+    forallInPlace([] PROTO_LAMBDA(
+        Var<T,NUMCOMPS,MEM>& a_c,
+        const Var<T,NUMCOMPS,MEM>& a_dg,
+        const Var<T,DIM,MEM,DIM>& a_dM,
+        const Var<T,1,MEM>& a_ddet)
+      {
+        const T twelfth = T(1)/T(12);
+        a_c(iE) += twelfth*a_ddet(0)*a_dg(iE);
+        for (int i = 0; i < DIM; ++i)
+          for (int j = 0; j < DIM; ++j)
+          {
+            a_c(iMOMX+i) += twelfth*a_dM(i,j)*a_dg(iMOMX+j);
+            a_c(iBX+i) += twelfth*a_dM(i,j)*a_dg(iBX+j);
+          }
+      },C,dG,dM,ddet);
+  }
+
+  // ---------------------------------------------------------------------------
+  // <G> = P(S, C); d<JU>/dt = -div(F) - <G>.
+  // ---------------------------------------------------------------------------
+  State source(valid);
+  forallInPlace([] PROTO_LAMBDA(
+      Var<T,NUMCOMPS,MEM>& a_g,
+      const Var<T,1,MEM>& a_s,
+      const Var<T,NUMCOMPS,MEM>& a_c)
+    {
+      a_g(iRHO) = 0;
+      for (int comp = 1; comp < NUMCOMPS; ++comp) a_g(comp) = a_s(0)*a_c(comp);
+    },source,S,C);
+  for (int e = 0; e < DIM; ++e)
+  {
+    BoxData<T,1,MEM> dS = delta[e](S,valid);
+    State dC = delta[e](C,valid);
+    forallInPlace([] PROTO_LAMBDA(
+        Var<T,NUMCOMPS,MEM>& a_g,
+        const Var<T,1,MEM>& a_ds,
+        const Var<T,NUMCOMPS,MEM>& a_dc)
+      {
+        for (int comp = 1; comp < NUMCOMPS; ++comp)
+          a_g(comp) += a_ds(0)*a_dc(comp)/T(12);
+      },source,dS,dC);
+  }
+  a_Rhs -= source;
+}
+
 template<
     typename T,
     typename MAP,

@@ -768,6 +768,33 @@ public:
                         const BoxData<T,DIM,MEM,DIM>& a_A_matrix0,
                         bool a_cellAverages = true) const;
 
+  // Powell source of the fourth-order standard operator in the
+  // symmetry-preserving form of the paper (powell_form 1). Subtracts
+  //   <G> = P(S, <A_cal G^sph>),
+  //   S = (D^0 Av^0)<adj(D_r)^00 B^0> + sum_{d=1,2} Q(<detA>, (D^d Av^d)<adj(D_r)^dd detA B^d>),
+  //   <G^sph> = (0, <B^sph>/4pi, <A u^sph . A B^sph>/4pi, <u^sph>),
+  //   A_cal = blockdiag(detA, detA A, detA, detA A),
+  // from a_Rhs. <detA> and <detA A> are the stored cell averages of the state
+  // conversion, so a discretely symmetric state gives <A_cal> times a radial
+  // function. a_W holds <W> with the total magnetic field; a_A_matrix0 is the
+  // pointwise basis, used only in the scalar u.B. Needs five ghost layers of
+  // a_USph and four of a_W.
+  inline void DivBPowellSymmetric(State& a_Rhs,
+                                  const State& a_USph,
+                                  const State& a_W,
+                                  const BoxData<T,DIM,MEM>& a_adjDr,
+                                  const BoxData<T,DIM,MEM,DIM>& a_A_matrix0) const;
+
+  // Cell averages of r^2 over the radial extent of each cell, integrated exactly
+  // for the radial map of radialMetrics. Constant in the angular directions.
+  inline void radialSquareAverage(BoxData<T,1,MEM>& a_r2, const Box& a_box) const;
+
+  // Radial pulse test (init_condition_type 2) with test_monopole_B0: set the
+  // monopole field in the radial ghost cells a_box of the stage state.
+  inline void addTestMonopoleB(BoxData<T,NUMCOMPS,MEM>& a_USph,
+                               const BoxData<T,1,MEM>& a_radius,
+                               const Box& a_box) const;
+
   // Compute physical div(B) from the same discrete operator used by Powell cleaning.
   // O2 AMR can supply its already prepared Cartesian primitives.
   // a_linear selects the divergence that is linear in B at the same order:
