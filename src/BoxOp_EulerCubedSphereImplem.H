@@ -72,7 +72,12 @@ BoxOp_EulerCubedSphere<T,MAP,MEM>::operator()
 
   if (ParseInputs::get_spatial_order() == 2)
   {
+    // The cached exact-background evaluation of the magnetized tests carries
+    // no GLM psi (as at fourth order).
+    const auto* glmPsi = m_glmPsi;
+    if (evaluatingBackground) m_glmPsi = nullptr;
     secondOrderOperator(a_Rhs,a_fluxes,a_USph,a_scale,a_cartesianPrimitives,a_activeFaces);
+    m_glmPsi = glmPsi;
     if (subtractBackground)
     {
       a_Rhs -= m_testBackgroundRhs;

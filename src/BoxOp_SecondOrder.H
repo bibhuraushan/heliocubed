@@ -2,6 +2,41 @@
 
 namespace HelioCubed
 {
+// PLM slopes of the cells on the low (sl) and high (sr) side of a face from
+// the differences a = m-mm, b = c-m, d = p-c: centred (limiter 0), minmod
+// (1, 2) or monotonized central (3).
+template<typename T>
+inline ACCEL_DECORATION void secondOrderSlopes(T& sl,T& sr,T a,T b,T d,int limiter)
+{
+    sl=T(0.5)*(a+b); sr=T(0.5)*(b+d);
+    if (limiter != 0)
+    {
+        sl = a*b <= 0 ? T(0) : (a>0 ? min(a,b) : max(a,b));
+        sr = b*d <= 0 ? T(0) : (b>0 ? min(b,d) : max(b,d));
+        // Monotonized central: minmod(2*dL, (dL+dR)/2, 2*dR).
+        // Keep zero slope at extrema and on either side of a plateau.
+        if (limiter == 3)
+        {
+            if (a*b > 0) sl=(a>0 ? T(1) : T(-1))*
+                min(T(0.5)*fabs(a+b),T(2)*min(fabs(a),fabs(b)));
+            if (b*d > 0) sr=(b>0 ? T(1) : T(-1))*
+                min(T(0.5)*fabs(b+d),T(2)*min(fabs(b),fabs(d)));
+        }
+    }
+}
+
+// The same reconstruction for one scalar (the GLM psi). A scalar has no
+// positivity fallback.
+template<typename T>
+inline ACCEL_DECORATION void reconstructSecondOrderScalar(T& lo,T& hi,
+    T mm,T m,T c,T p,int limiter)
+{
+    T sl,sr;
+    secondOrderSlopes(sl,sr,m-mm,c-m,p-c,limiter);
+    lo=m+T(0.5)*sl;
+    hi=c-T(0.5)*sr;
+}
+
 // Shared by materialized device faces and the fused HOST face loop. Keep
 // the limiter arithmetic and complete-state positivity fallback identical.
 template<typename T,class Left,class Right,class MM,class M,class C,class P>
@@ -10,22 +45,8 @@ inline ACCEL_DECORATION void reconstructSecondOrderFace(Left& lo,Right& hi,
 {
     for (int k=0; k<NUMCOMPS; ++k)
     {
-        T a=m(k)-mm(k), b=c(k)-m(k), d=p(k)-c(k);
-        T sl=T(0.5)*(a+b), sr=T(0.5)*(b+d);
-        if (limiter != 0)
-        {
-            sl = a*b <= 0 ? T(0) : (a>0 ? min(a,b) : max(a,b));
-            sr = b*d <= 0 ? T(0) : (b>0 ? min(b,d) : max(b,d));
-            // Monotonized central: minmod(2*dL, (dL+dR)/2, 2*dR).
-            // Keep zero slope at extrema and on either side of a plateau.
-            if (limiter == 3)
-            {
-                if (a*b > 0) sl=(a>0 ? T(1) : T(-1))*
-                    min(T(0.5)*fabs(a+b),T(2)*min(fabs(a),fabs(b)));
-                if (b*d > 0) sr=(b>0 ? T(1) : T(-1))*
-                    min(T(0.5)*fabs(b+d),T(2)*min(fabs(b),fabs(d)));
-            }
-        }
+        T sl,sr;
+        secondOrderSlopes(sl,sr,T(m(k)-mm(k)),T(c(k)-m(k)),T(p(k)-c(k)),limiter);
         lo(k)=m(k)+T(0.5)*sl;
         hi(k)=c(k)-T(0.5)*sr;
     }
@@ -162,6 +183,18 @@ inline void BoxOp_EulerCubedSphere<T,MAP,MEM>::secondOrderOperator(
     const T h=this->dx()[1];
     const bool magneticTest=isConstantMagneticFieldTest(ParseInputs::get_init_condition_type());
     const bool powell=ParseInputs::uses_powell_source();
+    // GLM cleaning (divergence_cleaning 2 or 3): StageLevel binds this patch's
+    // stage psi (ghost cells filled), its rate and c_h. Faces take Dedner's
+    // upwind values of the (B_n, psi) subsystem:
+    //   psi* = (psi_L+psi_R)/2 - (c_h/2)(B_nR-B_nL)    -> psi* N in the B flux
+    //   B_n* = (B_nL+B_nR)/2 - (psi_R-psi_L)/(2 c_h)   -> d<psi>/dt = -c_h^2 div(B*)
+    // with psi reconstructed by the same PLM and limiter as the state.
+    const bool glm=m_glmPsi!=nullptr;
+    const T ch=m_glmCh;
+    if (glm && (MEM!=HOST || !m_glmRhs || !(ch>0)))
+        throw std::runtime_error("GLM cleaning at second order needs host psi, its rate and c_h > 0");
+    Scalar glmMinusDiv;
+    if (glm) {glmMinusDiv.define(rhs.box());glmMinusDiv.setVal(0);}
     State converted;
     if (!cartesianPrimitives)
     {
@@ -207,8 +240,9 @@ inline void BoxOp_EulerCubedSphere<T,MAP,MEM>::secondOrderOperator(
         }
         const bool roe=ParseInputs::get_Riemann_solver_type()==2;
         const T entropy=ParseInputs::get_entropy_fix_coeff();
-        Scalar bface;
+        Scalar bface,gface;
         if (powell) bface.defineForOverwrite(faces);
+        if (glm) gface.defineForOverwrite(faces);
         if constexpr (MEM == HOST)
         {
             auto& cache=m_faceGeometry[dir];
@@ -246,6 +280,21 @@ inline void BoxOp_EulerCubedSphere<T,MAP,MEM>::secondOrderOperator(
                 && w.box().containsBox(faces.shift(Point::Basis(dir))),
                 "Fused PLM requires two normal ghost cells");
             T* output=fluxes[dir].data();T* magneticFlux=powell ? bface.data() : nullptr;
+            // GLM: psi has its own (larger) box; index it like the state.
+            T* glmFlux=glm ? gface.data() : nullptr;
+            const T* psi=glm ? m_glmPsi->data() : nullptr;
+            Box psiBox;
+            ptrdiff_t psiStep=0;
+            size_t psiSizes[DIM]={};
+            if (glm)
+            {
+                psiBox=m_glmPsi->box();
+                if (!psiBox.containsBox(faces.shift(-Point::Basis(dir,2)))
+                    || !psiBox.containsBox(faces.shift(Point::Basis(dir))))
+                    throw std::runtime_error("GLM psi lacks the two normal ghost layers of the PLM stencil");
+                for (int d=0; d<DIM; ++d) psiSizes[d]=psiBox.sizes()[d];
+                psiStep=dir==0 ? 1 : dir==1 ? ptrdiff_t(psiSizes[0]) : ptrdiff_t(psiSizes[0]*psiSizes[1]);
+            }
             PROTO_ASSERT(!activeFaces || (*activeFaces)[dir].box()==faces,
                 "The active AMR face mask must match the flux storage");
             const unsigned char* active=activeFaces ? (*activeFaces)[dir].data() : nullptr;
@@ -259,6 +308,8 @@ inline void BoxOp_EulerCubedSphere<T,MAP,MEM>::secondOrderOperator(
                 const auto& frame=cache->angular[angular++];
                 const size_t row=(low[0]-sourceBox.low()[0])+size_t(sizes[0])*
                     ((j-sourceBox.low()[1])+size_t(sizes[1])*(k-sourceBox.low()[2]));
+                const size_t psiRow=glm ? (low[0]-psiBox.low()[0])+psiSizes[0]*
+                    ((j-psiBox.low()[1])+psiSizes[1]*(k-psiBox.low()[2])) : 0;
                 for (int i=low[0]; i<=high[0]; ++i,++offset)
                 {
                     // Both adjacent coarse cells are replaced by fine-stage
@@ -267,6 +318,7 @@ inline void BoxOp_EulerCubedSphere<T,MAP,MEM>::secondOrderOperator(
                     {
                         for(int c=0;c<NUMCOMPS;++c) output[offset+c*stride]=0;
                         if(powell) magneticFlux[offset]=0;
+                        if(glm) glmFlux[offset]=0;
                         continue;
                     }
                     const T* center=source+row+i-low[0];
@@ -322,6 +374,24 @@ inline void BoxOp_EulerCubedSphere<T,MAP,MEM>::secondOrderOperator(
                             f+=T(0.5)*(l(iBX+d)+r(iBX+d))*frame.normal[d]*area;
                         magneticFlux[offset]=f;
                     }
+                    if (glm)
+                    {
+                        const T* q=psi+psiRow+(i-low[0]);
+                        T psiL,psiR;
+                        HelioCubed::reconstructSecondOrderScalar<T>(psiL,psiR,
+                            q[-2*psiStep],q[-psiStep],q[0],q[psiStep],limiter);
+                        // frame.frame[0] is the unit normal; frame.normal*area the face vector.
+                        T bnL=0,bnR=0;
+                        for (int d=0; d<DIM; ++d)
+                        {
+                            bnL+=l(iBX+d)*frame.frame[0][d];
+                            bnR+=r(iBX+d)*frame.frame[0][d];
+                        }
+                        const T psiStar=T(0.5)*(psiL+psiR)-T(0.5)*ch*(bnR-bnL);
+                        const T bnStar=T(0.5)*(bnL+bnR)-T(0.5)*(psiR-psiL)/ch;
+                        for (int d=0; d<DIM; ++d) out(iBX+d)+=psiStar*frame.normal[d]*area;
+                        glmFlux[offset]=bnStar*frame.norm*area;
+                    }
                 }
             }
         }
@@ -347,6 +417,25 @@ inline void BoxOp_EulerCubedSphere<T,MAP,MEM>::secondOrderOperator(
         }
         rhs += Stencil<T>::FluxDivergence(dir)(fluxes[dir],-scale/this->dx()[dir]);
         if (powell) minusDiv += Stencil<T>::FluxDivergence(dir)(bface,-scale/this->dx()[dir]);
+        if (glm) glmMinusDiv += Stencil<T>::FluxDivergence(dir)(gface,-T(1)/this->dx()[dir]);
+    }
+    if (glm)
+    {
+        // d<psi>/dt = -c_h^2 div(B*), with J = detA*dVolr as in computeDivB.
+        const Box valid=rhs.box();
+        if (!m_glmRhs->box().containsBox(valid))
+            throw std::runtime_error("GLM psi rate storage does not cover the patch");
+        Scalar detA=CubedSphereShell::detA<T,MEM>(valid,h,0);
+        Scalar r(valid),volumeR(valid);
+        Vector d(valid),a(valid);
+        radialMetrics(r,d,a,volumeR,valid);
+        Scalar rate(valid);
+        T ch2=ch*ch;
+        forallInPlace([] PROTO_LAMBDA(Var<T,1,MEM>& rate,const Var<T,1,MEM>& minusJDiv,
+            const Var<T,1,MEM>& det,const Var<T,1,MEM>& volume,T ch2)
+        {rate(0)=ch2*minusJDiv(0)/(det(0)*volume(0));},
+            rate,glmMinusDiv,detA,volumeR,ch2);
+        rate.copyTo(*m_glmRhs);
     }
     if (powell)
     {

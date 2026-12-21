@@ -805,7 +805,8 @@ public:
                           bool a_cartesianPrimitives = false,
                           bool a_linear = false) const;
 
-  // GLM (Dedner) cleaning, divergence_cleaning 2 or 3. Standard O4 operator only.
+  // GLM (Dedner) cleaning, divergence_cleaning 2 or 3, standard O4 operator.
+  // (At second order secondOrderOperator computes the GLM face values itself.)
   // Add the grad(psi) term to the mapped magnetic flux in direction a_dir.
   // psi* = <psi> - (c_h/2)[B_n] is the GLM Riemann value; the jump [B_n]
   // is nonzero only where the limiter separated the left and right states.

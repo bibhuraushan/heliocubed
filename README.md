@@ -121,10 +121,34 @@ the fit epoch and propagation settings; calendar times in reports also use `Z`.
 | --- | --- | --- |
 | 0 | None | Every scheme |
 | 1 | Powell eight-wave source (default) | Every scheme |
-| 2 | Dedner mixed GLM | Standard fourth-order operator, uniform grid or AMR |
+| 2 | Dedner mixed GLM | Standard fourth-order operator, uniform grid or AMR; second order (PLM), `amr_max_level=0` |
 | 3 | GLM plus the Powell source | As 2 |
 | 4 | Poisson projection | Every spatial scheme, `amr_max_level=0` |
 | 5 | Poisson projection plus the Powell source | As 4 |
+
+### GLM cleaning at second order
+
+With `spatial_order 2` the face values come from Dedner's upwind solution of
+the (B_n, psi) subsystem, with psi reconstructed by the same PLM and limiter
+as the state (no positivity fallback):
+
+    psi* = (psi_L + psi_R)/2 - (c_h/2)(B_nR - B_nL)      psi* N is added to the Cartesian B flux
+    B_n* = (B_nL + B_nR)/2 - (psi_R - psi_L)/(2 c_h)     d<psi>/dt = -c_h^2 div(B*)
+
+div(B*) is normalized by J = detA dVolr, as the output `divB` is. The
+fourth-order operator instead uses a centred psi and the Powell divergence;
+the psi jump term is needed here because SSPRK2 is unstable for a purely
+centred wave system. psi ghost cells, the damping, c_h and the files are as
+at fourth order.
+
+**Cleaning speed and CFL.** The adaptive c_h gives the cleaning wave the
+summed Courant number `CFL * glm_ch_factor` (sum over directions of
+c_h dt/dx, in the cell where it is largest). The timestep estimate adds |v|
+to every direction, so the MHD waves themselves run below `CFL`, but the
+cleaning wave moves at c_h in every direction. With PLM and SSPRK2 keep
+`CFL * glm_ch_factor` below 1: a file-driven solar wind at `CFL 1.5` failed
+at the inner boundary within 30 steps with `glm_ch_factor 1` and ran with
+0.6 and 0.5.
 
 ### GLM cleaning with AMR
 
